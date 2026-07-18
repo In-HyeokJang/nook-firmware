@@ -1,0 +1,14 @@
+# Secrets (WiFi / API 자격증명)
+secrets.h
+
+# 빌드 산출물
+build/
+*.bin
+
+# OS
+.DS_Store
+
+# Claude Code 로컬 설정 (머신 전용)
+.claude/
+
+# .vscode/ 는 의도적으로 커밋함 (settings.json 공유 목적) — ignore 하지 않음
