@@ -1,52 +1,127 @@
 #include <DHT.h>
+#include <WiFi.h>
+#include <PubSubClient.h>   // Library Manager: "PubSubClient" by Nick O'Leary
+#include <ArduinoJson.h>    // Library Manager: "ArduinoJson" by Benoit Blanchon (v7)
+#include "secrets.h"        // WiFi/기기/브로커 설정 — secrets.example.h 복사해서 생성
 
-// ---------- 핀 (기존 배선 유지) ----------
-const int PIN_RELAY_LIGHT = 14;  // 릴레이 IN1 - 조명/상시 (Low-trigger)
-const int PIN_RELAY_PUMP  = 26;  // 릴레이 IN2 - 펌프 (다음주 연결)
-#define DHTPIN        4          // DHT22 OUT
-#define DHTTYPE       DHT22
-#define PIN_SOIL_AO   34         // HW-103 AO (ADC1 전용)
-#define PIN_SOIL_PWR  25         // HW-103 VCC (측정 시에만 ON)
+// ============================================================================
+//  Nook 노드 펌웨어
+//  - 로컬: DHT22 온습도 + 토양수분 측정, 릴레이로 조명(CH1)/펌프(CH2) 자동급수
+//  - 네트워크: MQTT(EMQX)로 센서 전송 + 원격 명령 수신
+//
+//  ★ 설계 원칙: 네트워크는 부가기능이다. WiFi/MQTT가 끊겨도 아래 로컬 자동급수는
+//    계속 동작한다(화분은 인터넷 없이도 살아야 한다). 네트워크 코드는 로컬 로직을
+//    막지 않도록 전부 non-blocking 으로 처리한다.
+// ============================================================================
 
-DHT dht(DHTPIN, DHTTYPE);
+// ---------- 배선 맵 ----------
+// ★ 신호선은 전부 보드 "왼쪽 열"에 모아 배선이 보드를 가로지르지 않게 배치했다.
+//   왼쪽 열 순서(위→아래): 3V3 EN 36 39 [34] 35 [32] 33 [25] 26 [27] [14] 12 GND 13 … 5V
+//   → 위쪽=센서 / 아래쪽=릴레이, 그룹 사이에 빈 핀을 한 칸씩 둬서 구분한다.
+//
+//   GPIO 34 ← HW-103 AO        : 토양수분 아날로그 입력 (ADC1 / 입력 전용 핀)
+//   GPIO 32 → HW-103 VCC       : 토양센서 전원. 측정 순간에만 ON (전극 부식 방지)
+//   GPIO 25 ↔ DHT22 DATA       : 온습도 (단선 양방향이라 입력 전용 핀 불가)
+//   GPIO 27 → 2CH 릴레이 IN2   : 펌프 (CH2), Low-trigger
+//   GPIO 14 → 2CH 릴레이 IN1   : 조명 (CH1), Low-trigger
+//   3V3     → DHT22 VCC, 릴레이 VCC (옵토커플러 로직 측)
+//   GND     → DHT22 GND, HW-103 GND   ← 이 두 가닥만. 릴레이 GND는 연결하지 않는다.
+//
+// ★ 릴레이는 JD-VCC 점퍼캡을 제거하고 코일/로직 전원을 분리한다.
+//     JD-VCC = 5V(별도 어댑터), 릴레이 GND = 그 어댑터의 GND, VCC = ESP32 3V3.
+//   VCC를 5V로 주면 안 된다:
+//     (1) IN을 3.3V HIGH로 올려도 옵토 LED 양단에 1.7V가 남는다(Vf≈1.2V).
+//         잔류 전류로 릴레이가 확실히 안 꺼진다 → 펌프가 안 멈추는 사고.
+//     (2) IN 핀이 모듈 내부에서 5V로 풀업돼 있어, GPIO가 High-Z가 되는 부팅/리셋
+//         순간 5V가 GPIO로 역유입된다. ESP32는 5V 톨러런트가 아니다.
+//   로직 측은 3V3 → LED → IN → GPIO 싱크로 루프가 닫히므로 ESP32 GND를 릴레이
+//   모듈에 물릴 필요가 없다. 물리면 코일 노이즈가 ESP32 전원에 올라타 리셋이 난다.
+const int PIN_RELAY_LIGHT = 14;
+const int PIN_RELAY_PUMP  = 27;
+const int PIN_DHT         = 25;
+const int PIN_SOIL_AO     = 34;
+const int PIN_SOIL_PWR    = 32;
+
+// 배선을 다시 만질 때 잘못된 핀으로 옮기는 걸 컴파일 단계에서 막는다.
+// WiFi는 GPIO를 전혀 쓰지 않지만, 켜져 있는 동안 ADC2 핀(0/2/4/12~15/25~27)의
+// analogRead()가 실패한다. 그래서 토양 AO만은 반드시 ADC1(32~39)이어야 한다.
+static_assert(PIN_SOIL_AO >= 32 && PIN_SOIL_AO <= 39,
+              "PIN_SOIL_AO must be ADC1 (GPIO32-39): ADC2 reads fail while WiFi is on");
+// GPIO34~39는 입력 전용이라 출력/양방향 용도로 쓸 수 없다.
+static_assert(PIN_SOIL_PWR    < 34 || PIN_SOIL_PWR    > 39, "PIN_SOIL_PWR must be output-capable (not GPIO34-39)");
+static_assert(PIN_DHT         < 34 || PIN_DHT         > 39, "PIN_DHT is bidirectional; GPIO34-39 are input-only");
+static_assert(PIN_RELAY_LIGHT < 34 || PIN_RELAY_LIGHT > 39, "PIN_RELAY_LIGHT must be output-capable (not GPIO34-39)");
+static_assert(PIN_RELAY_PUMP  < 34 || PIN_RELAY_PUMP  > 39, "PIN_RELAY_PUMP must be output-capable (not GPIO34-39)");
+// GPIO6~11 은 내장 플래시 전용 — 물리면 부팅 자체가 안 된다.
+constexpr bool notFlashPin(int p) { return p < 6 || p > 11; }
+static_assert(notFlashPin(PIN_RELAY_LIGHT) && notFlashPin(PIN_RELAY_PUMP)
+           && notFlashPin(PIN_DHT)         && notFlashPin(PIN_SOIL_PWR),
+              "GPIO6-11 are reserved for the internal SPI flash");
+
+#define DHTTYPE DHT22
+DHT dht(PIN_DHT, DHTTYPE);
 
 // ---------- 운영 스위치 ----------
-const bool CALIBRATION_MODE = false;  // 재캘리브 필요할 때만 true
+const bool CALIBRATION_MODE = false;  // true면 soil raw 값만 1초마다 출력하고 나머지 로직 정지
 const bool LIGHT_ALWAYS_ON  = true;   // CH1 상시 ON (나중에 스케줄 붙이면 false)
-const bool PUMP_DRY_RUN     = true;   // 펌프 미연결 → 로그만, 신호 안 보냄
-                                      //  ★ 다음주 펌프 연결하면 false로
+// ★ 배선 재배치(DHT 4→25 / 토양PWR 25→32 / 펌프 26→27) 중이라 true로 올려둠.
+//   배선 확정 + 부팅 핀맵 확인 + 흙 캘리브레이션까지 끝낸 뒤 false로 되돌릴 것.
+const bool PUMP_DRY_RUN     = true;   // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
 
 // ---------- 캘리브레이션 ----------
-int RAW_DRY = 4095;   // 공기 중 (측정 완료)
-int RAW_WET = 1450;   // 물속 (측정 완료)
+// CALIBRATION_MODE=true로 올려 raw를 직접 읽고 채운다. 0%=DRY, 100%=WET 기준점.
+const int RAW_DRY = 4095;   // 공기 중 (측정 완료)
+const int RAW_WET = 1450;   // 물속   (측정 완료)
 // ※ 흙에 꽂은 실제 값 확인 후 아래 임계치 재조정 필요
 
 // ---------- 급수 정책 ----------
 const int MOISTURE_ON  = 30;   // 이 % 미만이면 급수
 const int MOISTURE_OFF = 55;   // 이 % 넘으면 정지
-const unsigned long PUMP_MAX_MS   = 8UL * 1000;         // 1회 최대 8초
-const unsigned long PUMP_COOLDOWN = 30UL * 60 * 1000;   // 급수 후 30분 대기
-const unsigned long READ_INTERVAL = 5000;
+const unsigned long PUMP_MAX_MS      = 8UL * 1000;         // 자동급수 1회 최대 8초
+const unsigned long PUMP_HARD_MAX_MS = 30UL * 1000;        // 원격 명령도 절대 이 이상 못 돌린다(안전)
+const unsigned long PUMP_COOLDOWN    = 30UL * 60 * 1000;   // 급수 후 30분 대기
+const unsigned long READ_INTERVAL    = 5000;               // 측정 주기 5초
+
+// ---------- 네트워크 정책 ----------
+const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
+const unsigned long MQTT_RETRY_MS   = 3000;          // MQTT 재접속 시도 간격
+const unsigned long WIFI_WAIT_MS    = 15000;         // 최초 WiFi 연결 대기 상한
+
+// MQTT 토픽 — DEVICE_ID(secrets.h)로 컴파일 타임에 결합.  예: nook/<uuid>/sensor
+const char* TOPIC_SENSOR  = "nook/" DEVICE_ID "/sensor";
+const char* TOPIC_STATUS  = "nook/" DEVICE_ID "/status";
+const char* TOPIC_COMMAND = "nook/" DEVICE_ID "/command";
 
 // ---------- 상태 ----------
-unsigned long lastRead = 0, pumpStartAt = 0, pumpEndedAt = 0;
+unsigned long lastRead = 0, pumpStartAt = 0, pumpEndedAt = 0, lastSend = 0, lastMqttTry = 0;
 bool pumpOn = false;
+unsigned long pumpRunMs = PUMP_MAX_MS;   // 이번 급수의 최대 지속시간(원격 명령이 덮어씀)
+
+// 마지막 측정값 — 전송 시점에 사용 (측정 5초 / 전송 30초라 분리 보관)
+float lastT = NAN, lastH = NAN;
+int   lastPercent = -1;
+bool  lastSoilOk  = false;
+
+WiFiClient   net;
+PubSubClient mqtt(net);
 
 // ================= 릴레이 =================
 void relayWrite(int pin, bool on) { digitalWrite(pin, on ? LOW : HIGH); }
 
 // CH1 조명 — 지금은 상시 ON. 나중에 여기에 스케줄 로직 추가
 void updateLight() {
-  if (LIGHT_ALWAYS_ON) return;   // setup에서 켠 상태 유지
+  if (LIGHT_ALWAYS_ON) return;   // setup에서 켠 상태 유지(원격 light_on/off는 이 상태를 덮어씀)
   // TODO: NTP 시간 기반 작물별 점등 스케줄
 }
 
 // ================= 펌프 =================
-void pumpStart() {
+// runMs: 이번 급수의 최대 지속시간. 자동급수는 PUMP_MAX_MS, 원격은 요청 duration(단 HARD 상한).
+void pumpStart(unsigned long runMs) {
   if (pumpOn) return;
   pumpOn = true; pumpStartAt = millis();
+  pumpRunMs = runMs;
   if (!PUMP_DRY_RUN) relayWrite(PIN_RELAY_PUMP, true);
-  Serial.printf(">> 펌프 ON%s\n", PUMP_DRY_RUN ? " (모의 - 미연결)" : "");
+  Serial.printf(">> 펌프 ON (%lus)%s\n", runMs / 1000, PUMP_DRY_RUN ? " (모의 - 신호 미출력)" : "");
 }
 
 void pumpStop(const char* reason) {
@@ -83,23 +158,146 @@ void updatePump(int percent, bool soilOk) {
   if (!soilOk) { pumpStop("센서 이상"); return; }          // 안전장치 1
 
   if (pumpOn) {
-    if (millis() - pumpStartAt >= PUMP_MAX_MS) { pumpStop("최대시간 도달"); return; }  // 안전장치 2
+    if (millis() - pumpStartAt >= pumpRunMs) { pumpStop("최대시간 도달"); return; }  // 안전장치 2
     if (percent >= MOISTURE_OFF) { pumpStop("목표 도달"); return; }
   } else {
-    if (pumpEndedAt != 0 && millis() - pumpEndedAt < PUMP_COOLDOWN) return;            // 안전장치 3
-    if (percent < MOISTURE_ON) pumpStart();
+    if (pumpEndedAt != 0 && millis() - pumpEndedAt < PUMP_COOLDOWN) return;        // 안전장치 3
+    if (percent < MOISTURE_ON) pumpStart(PUMP_MAX_MS);
   }
+}
+
+// ================= 네트워크: WiFi =================
+void wifiConnect() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);       // 끊기면 자동 재연결(로컬 로직 방해 없이)
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.print("[WiFi] 연결 시도");
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_WAIT_MS) {
+    delay(500); Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("\n[WiFi] 연결됨. IP=%s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("\n[WiFi] 연결 실패 — 오프라인 로컬 급수로 계속 동작합니다.");
+  }
+}
+
+// ================= 네트워크: MQTT 명령 수신 =================
+// 서버가 nook/<id>/command 로 보내는 JSON을 파싱해 처리.
+//   {"action":"water","duration":5}  {"action":"light_on"}  {"action":"light_off"}
+void onCommand(char* topic, byte* payload, unsigned int len) {
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, len);
+  if (err) { Serial.printf("[MQTT] 명령 파싱 실패: %s\n", err.c_str()); return; }
+
+  const char* action = doc["action"] | "";
+
+  if (strcmp(action, "water") == 0) {
+    int dur = doc["duration"] | 5;   // duration 없으면 기본 5초
+    // 방어: 0/음수/과대값 차단. 음수를 unsigned로 캐스팅하면 거대한 값이 되어
+    //       상한(30초)까지 급수될 수 있다 → 1~30초로 clamp.
+    dur = constrain(dur, 1, (int)(PUMP_HARD_MAX_MS / 1000));
+    unsigned long ms = (unsigned long)dur * 1000UL;
+    Serial.printf("[MQTT] 원격 급수 명령 %ds\n", dur);
+    pumpStart(ms);                   // 원격은 쿨다운 무시(사용자 의도). pumpOn이면 무시됨.
+  } else if (strcmp(action, "light_on") == 0) {
+    Serial.println("[MQTT] 원격 조명 ON");
+    relayWrite(PIN_RELAY_LIGHT, true);
+  } else if (strcmp(action, "light_off") == 0) {
+    Serial.println("[MQTT] 원격 조명 OFF");
+    relayWrite(PIN_RELAY_LIGHT, false);
+  } else {
+    Serial.printf("[MQTT] 알 수 없는 명령 무시: %s\n", action);
+  }
+}
+
+// ================= 네트워크: MQTT 접속 =================
+// non-blocking. 끊겨 있으면 MQTT_RETRY_MS 간격으로 한 번씩만 재시도한다.
+void mqttEnsure() {
+  if (mqtt.connected()) return;
+  if (millis() - lastMqttTry < MQTT_RETRY_MS) return;
+  lastMqttTry = millis();
+
+  Serial.print("[MQTT] 접속 시도... ");
+  // LWT: 노드가 죽으면 브로커가 status=offline(retain)을 대신 발행한다.
+  bool ok = (strlen(MQTT_USERNAME) > 0)
+      ? mqtt.connect(DEVICE_ID, MQTT_USERNAME, MQTT_PASSWORD, TOPIC_STATUS, 1, true, "offline")
+      : mqtt.connect(DEVICE_ID, nullptr, nullptr, TOPIC_STATUS, 1, true, "offline");
+
+  if (ok) {
+    mqtt.publish(TOPIC_STATUS, "online", true);   // retain: 대시보드가 언제 붙어도 최신 상태
+    mqtt.subscribe(TOPIC_COMMAND, 1);
+    Serial.println("연결됨");
+  } else {
+    Serial.printf("실패(rc=%d)\n", mqtt.state());
+  }
+}
+
+// ================= 네트워크: 센서 전송 =================
+void publishSensor() {
+  if (!mqtt.connected()) return;
+
+  JsonDocument doc;
+  if (!isnan(lastT)) doc["temperature"]  = lastT;
+  if (!isnan(lastH)) doc["humidity"]     = lastH;
+  if (lastSoilOk)    doc["soilMoisture"] = lastPercent;
+  // light, co2 는 이 노드에 센서가 없으므로 필드 자체를 생략(서버 nullable)
+
+  char buf[128];
+  size_t n = serializeJson(doc, buf, sizeof(buf));
+  mqtt.publish(TOPIC_SENSOR, (const uint8_t*)buf, n, false);
+  Serial.printf("[MQTT] 센서 전송: %s\n", buf);
+}
+
+// ================= 배선 점검용 핀맵 =================
+// 보드 왼쪽 열을 실제 물리 순서 그대로 출력한다. 부팅 직후 시리얼 출력과 눈앞의
+// 보드를 위에서부터 한 줄씩 대조하면 어느 칸이 잘못 꽂혔는지 바로 보인다.
+// 역할은 위쪽 핀 상수에서 끌어오므로, 상수를 바꾸면 이 출력도 자동으로 따라간다.
+// (오른쪽 열은 의도적으로 전부 비워둔다 — 배선이 보드를 가로지르지 않게 하려고)
+void printPinMap() {
+  struct Slot { const char* label; int gpio; };   // gpio<0 : 전원/특수 핀
+  static const Slot LEFT[] = {
+    {"3V3", -1}, {"EN ", -1}, {"36 ", 36}, {"39 ", 39}, {"34 ", 34},
+    {"35 ", 35}, {"32 ", 32}, {"33 ", 33}, {"25 ", 25}, {"26 ", 26},
+    {"27 ", 27}, {"14 ", 14}, {"12 ", 12}, {"GND", -1}, {"13 ", 13},
+  };
+
+  Serial.println("---- 배선 점검: 보드 왼쪽 열 (위 -> 아래) ----");
+  for (const Slot& s : LEFT) {
+    const char* role = ".";
+    if      (s.gpio >= 0 && s.gpio == PIN_SOIL_AO)     role = "<--  HW-103 AO    (토양 아날로그, ADC1)";
+    else if (s.gpio >= 0 && s.gpio == PIN_SOIL_PWR)    role = "-->  HW-103 VCC   (측정 순간만 ON)";
+    else if (s.gpio >= 0 && s.gpio == PIN_DHT)         role = "<->  DHT22 DATA";
+    else if (s.gpio >= 0 && s.gpio == PIN_RELAY_PUMP)  role = "-->  릴레이 IN2   (펌프)";
+    else if (s.gpio >= 0 && s.gpio == PIN_RELAY_LIGHT) role = "-->  릴레이 IN1   (조명)";
+    else if (strcmp(s.label, "3V3") == 0)              role = "-->  DHT22 VCC + 릴레이 VCC(로직 측)";
+    else if (strcmp(s.label, "GND") == 0)              role = "<--  DHT22 GND + HW-103 GND  ※릴레이 GND 연결 금지";
+    Serial.printf("  %s  %s\n", s.label, role);
+  }
+  Serial.println("  ...");
+  Serial.println("  5V   .    (미사용 — 릴레이 코일은 별도 5V 어댑터의 JD-VCC로)");
+  Serial.println("  보드 오른쪽 열: 전부 미사용");
+  Serial.println("--------------------------------------------");
 }
 
 // ================= 메인 =================
 void setup() {
+  // ★ 부팅하면 무엇보다 먼저 펌프 릴레이를 OFF로 확정한다.
+  //   Low-trigger 릴레이라 핀이 floating이면 부팅 순간 펌프가 잠깐 돌 수 있다.
+  //   실펌프가 물려 있으므로 Serial/센서 초기화보다 이걸 앞세운다.
+  //   (모듈 VCC=3V3이면 IN이 내부에서 3.3V로 풀업돼 부팅 시 OFF 쪽으로 쏠리지만,
+  //    IN2–3V3 사이 10k 풀업 저항을 외부에 다는 것이 확실하다. GPIO14(IN1)는
+  //    부팅 시 디버그 펄스가 나가는 핀이라 조명이 순간 딸깍할 수 있다 — 무해.
+  //    이 이유로 펌프는 GPIO14가 아닌 GPIO27에 둔다.)
+  pinMode(PIN_RELAY_PUMP, OUTPUT);
+  relayWrite(PIN_RELAY_PUMP, false);             // 펌프 OFF 먼저
+  pinMode(PIN_RELAY_LIGHT, OUTPUT);
+  relayWrite(PIN_RELAY_LIGHT, LIGHT_ALWAYS_ON);  // CH1 상시 ON
+
   Serial.begin(115200);
   delay(200);
-
-  pinMode(PIN_RELAY_LIGHT, OUTPUT);
-  pinMode(PIN_RELAY_PUMP,  OUTPUT);
-  relayWrite(PIN_RELAY_PUMP,  false);            // 펌프는 항상 OFF로 시작
-  relayWrite(PIN_RELAY_LIGHT, LIGHT_ALWAYS_ON);  // CH1 상시 ON
 
   pinMode(PIN_SOIL_PWR, OUTPUT);
   digitalWrite(PIN_SOIL_PWR, LOW);
@@ -108,11 +306,22 @@ void setup() {
   analogReadResolution(12);                         // 0~4095
 
   dht.begin();
+
+  // --- 네트워크 초기화 (실패해도 로컬 로직은 계속) ---
+  wifiConnect();
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setCallback(onCommand);
+  mqtt.setKeepAlive(20);
+
   Serial.println("== Nook 노드 시작 ==");
-  Serial.printf("CH1(조명/P14): %s\n", LIGHT_ALWAYS_ON ? "상시 ON" : "스케줄");
-  Serial.printf("CH2(펌프/P26): %s\n", PUMP_DRY_RUN ? "모의 모드 (미연결)" : "실제 동작");
+  Serial.printf("기기 토픽: nook/%s/*\n", DEVICE_ID);
+  Serial.printf("CH1 조명 (IN1/GPIO%d): %s\n", PIN_RELAY_LIGHT, LIGHT_ALWAYS_ON ? "상시 ON" : "스케줄");
+  Serial.printf("CH2 펌프 (IN2/GPIO%d): %s\n", PIN_RELAY_PUMP, PUMP_DRY_RUN ? "모의 모드" : "실제 동작");
+  Serial.printf("토양센서 (AO/GPIO%d, PWR/GPIO%d)\n", PIN_SOIL_AO, PIN_SOIL_PWR);
+  Serial.printf("DHT22   (DATA/GPIO%d)\n", PIN_DHT);
   Serial.printf("급수 기준: %d%% 미만 -> ON / %d%% 이상 -> OFF\n", MOISTURE_ON, MOISTURE_OFF);
-  Serial.println("--------------------------");
+  if (PUMP_DRY_RUN) Serial.println("!! PUMP_DRY_RUN=true — 펌프 신호가 나가지 않습니다. 배선 확정 후 false로 되돌리세요.");
+  printPinMap();
 }
 
 void loop() {
@@ -123,8 +332,18 @@ void loop() {
     return;
   }
 
+  // --- 네트워크 유지 (non-blocking) ---
+  if (WiFi.status() == WL_CONNECTED) {
+    mqttEnsure();
+    mqtt.loop();                                  // 수신 콜백(onCommand) 처리
+    if (mqtt.connected() && millis() - lastSend >= SEND_INTERVAL) {
+      lastSend = millis();
+      publishSensor();
+    }
+  }
+
   // 펌프 타임아웃은 매 루프 체크 (5초 주기에 갇히면 안 됨)
-  if (pumpOn && millis() - pumpStartAt >= PUMP_MAX_MS) pumpStop("최대시간 도달");
+  if (pumpOn && millis() - pumpStartAt >= pumpRunMs) pumpStop("최대시간 도달");
   updateLight();
 
   if (millis() - lastRead < READ_INTERVAL) { delay(50); return; }
@@ -135,6 +354,12 @@ void loop() {
   int  raw     = readSoilRaw();
   bool soilOk  = isSoilSane(raw);
   int  percent = soilOk ? rawToPercent(raw) : -1;
+
+  // 전송용으로 마지막 측정값 보관 (온습도 읽기 실패 시 NAN → 전송에서 필드 생략)
+  lastT = isnan(t) ? NAN : t;
+  lastH = isnan(h) ? NAN : h;
+  lastPercent = percent;
+  lastSoilOk  = soilOk;
 
   if (isnan(h) || isnan(t)) Serial.print("[DHT22] 읽기 실패   ");
   else                      Serial.printf("[대기] %.1f°C / %.1f%%   ", t, h);
