@@ -86,7 +86,6 @@ const unsigned long READ_INTERVAL    = 5000;               // 측정 주기 5초
 // ---------- 네트워크 정책 ----------
 const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
 const unsigned long MQTT_RETRY_MS   = 3000;          // MQTT 재접속 시도 간격
-const unsigned long WIFI_WAIT_MS    = 15000;         // 최초 WiFi 연결 대기 상한
 
 // MQTT 토픽 — DEVICE_ID(secrets.h)로 컴파일 타임에 결합.  예: nook/<uuid>/sensor
 const char* TOPIC_SENSOR  = "nook/" DEVICE_ID "/sensor";
@@ -173,6 +172,7 @@ void updatePump(int percent, bool soilOk) {
 // non-blocking: 포털 대기 중에도 loop()의 로컬 급수 로직이 멈추지 않는다.
 void wifiSetup() {
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);         // WiFi 끊기면 자동 재연결(무인 동작 — 라우터 재부팅 등)
   wm.setConfigPortalBlocking(false);   // 포털을 백그라운드로 — 로컬 급수 방해 금지
   wm.setConfigPortalTimeout(0);        // 설정 완료 전까지 포털 유지
 
