@@ -9,10 +9,6 @@
 // ============================================================================
 #pragma once
 
-// ---------- WiFi ----------
-#define WIFI_SSID       "your-wifi-ssid"
-#define WIFI_PASSWORD   "your-wifi-password"
-
 // ---------- 기기 식별자 ----------
 // nook-web 에서 기기를 등록하면 발급되는 UUID.  MQTT 토픽이 이 값으로 구성됩니다.
 //   예: nook/9d2esd6e0-f2s8-4384-a5e2-3c46c3211e436/sensor

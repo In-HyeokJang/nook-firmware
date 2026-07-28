@@ -1,8 +1,9 @@
 #include <DHT.h>
 #include <WiFi.h>
+#include <WiFiManager.h>    // Library Manager: "WiFiManager" by tzapu (SoftAP 캡티브 포털)
 #include <PubSubClient.h>   // Library Manager: "PubSubClient" by Nick O'Leary
 #include <ArduinoJson.h>    // Library Manager: "ArduinoJson" by Benoit Blanchon (v7)
-#include "secrets.h"        // WiFi/기기/브로커 설정 — secrets.example.h 복사해서 생성
+#include "secrets.h"        // 기기/브로커 설정 — secrets.example.h 복사해서 생성 (WiFi는 SoftAP 포털이 관리)
 
 // ============================================================================
 //  Nook 노드 펌웨어
@@ -104,6 +105,7 @@ bool  lastSoilOk  = false;
 
 WiFiClient   net;
 PubSubClient mqtt(net);
+WiFiManager  wm;
 
 // ================= 릴레이 =================
 void relayWrite(int pin, bool on) { digitalWrite(pin, on ? LOW : HIGH); }
@@ -166,21 +168,19 @@ void updatePump(int percent, bool soilOk) {
   }
 }
 
-// ================= 네트워크: WiFi =================
-void wifiConnect() {
+// ================= 네트워크: WiFi (SoftAP 프로비저닝) =================
+// 저장된 WiFi 자격증명이 있으면 STA로 자동접속, 없으면 SoftAP(Nook-Setup) 캡티브 포털을 연다.
+// non-blocking: 포털 대기 중에도 loop()의 로컬 급수 로직이 멈추지 않는다.
+void wifiSetup() {
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);       // 끊기면 자동 재연결(로컬 로직 방해 없이)
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  wm.setConfigPortalBlocking(false);   // 포털을 백그라운드로 — 로컬 급수 방해 금지
+  wm.setConfigPortalTimeout(0);        // 설정 완료 전까지 포털 유지
 
-  Serial.print("[WiFi] 연결 시도");
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_WAIT_MS) {
-    delay(500); Serial.print(".");
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("\n[WiFi] 연결됨. IP=%s\n", WiFi.localIP().toString().c_str());
+  if (wm.autoConnect("Nook-Setup")) {
+    Serial.printf("[WiFi] 연결됨. IP=%s\n", WiFi.localIP().toString().c_str());
   } else {
-    Serial.println("\n[WiFi] 연결 실패 — 오프라인 로컬 급수로 계속 동작합니다.");
+    Serial.println("[WiFi] 설정 포털 열림(SSID: Nook-Setup). 폰으로 접속해 집 WiFi를 입력하세요.");
+    Serial.println("       (설정 전까지 오프라인 로컬 급수로 계속 동작합니다.)");
   }
 }
 
@@ -307,7 +307,7 @@ void setup() {
   dht.begin();
 
   // --- 네트워크 초기화 (실패해도 로컬 로직은 계속) ---
-  wifiConnect();
+  wifiSetup();
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setCallback(onCommand);
   mqtt.setKeepAlive(20);
@@ -329,6 +329,15 @@ void loop() {
     Serial.printf("soil raw = %4d\n", readSoilRaw());
     delay(1000);
     return;
+  }
+
+  wm.process();   // 비블로킹 SoftAP 포털 처리 (열려있을 때만 동작)
+
+  // WiFi 재설정: 시리얼에 'r' 입력 시 저장된 자격증명 초기화 후 재부팅(테스트/재배포용)
+  if (Serial.available() && Serial.read() == 'r') {
+    Serial.println("[WiFi] 설정 초기화 후 재부팅");
+    wm.resetSettings();
+    ESP.restart();
   }
 
   // --- 네트워크 유지 (non-blocking) ---
