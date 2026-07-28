@@ -221,10 +221,9 @@ void mqttEnsure() {
   lastMqttTry = millis();
 
   Serial.print("[MQTT] 접속 시도... ");
+  // device_key를 비밀번호로 인증(username=DEVICE_ID). 익명 접속 제거.
   // LWT: 노드가 죽으면 브로커가 status=offline(retain)을 대신 발행한다.
-  bool ok = (strlen(MQTT_USERNAME) > 0)
-      ? mqtt.connect(DEVICE_ID, MQTT_USERNAME, MQTT_PASSWORD, TOPIC_STATUS, 1, true, "offline")
-      : mqtt.connect(DEVICE_ID, nullptr, nullptr, TOPIC_STATUS, 1, true, "offline");
+  bool ok = mqtt.connect(DEVICE_ID, DEVICE_ID, DEVICE_KEY, TOPIC_STATUS, 1, true, "offline");
 
   if (ok) {
     mqtt.publish(TOPIC_STATUS, "online", true);   // retain: 대시보드가 언제 붙어도 최신 상태
