@@ -9,21 +9,15 @@
 // ============================================================================
 #pragma once
 
-// ---------- WiFi ----------
-#define WIFI_SSID       "your-wifi-ssid"
-#define WIFI_PASSWORD   "your-wifi-password"
-
 // ---------- 기기 식별자 ----------
 // nook-web 에서 기기를 등록하면 발급되는 UUID.  MQTT 토픽이 이 값으로 구성됩니다.
 //   예: nook/9d2esd6e0-f2s8-4384-a5e2-3c46c3211e436/sensor
 #define DEVICE_ID       "00000000-0000-0000-0000-000000000000"
+// MQTT 인증용 device key. 발급된 device key(비밀 — 노출 금지).
+// 관리자 발급 페이지의 device key 값으로 채우세요.
+#define DEVICE_KEY      "0000000000000000000000000000000000000000"
 
 // ---------- MQTT 브로커 (EMQX) ----------
 // 서버는 평문 TCP 1883 을 씁니다 (TLS/8883 미설정 — WiFiClientSecure 불필요).
 #define MQTT_BROKER     "54.380.123.77"   // 브로커 호스트 또는 IP
 #define MQTT_PORT       1883
-
-// EMQX 인증.  현재 서버는 익명 연결을 허용하므로 비워 두면 됩니다.
-// 운영에서 EMQX 콘솔(:18083)로 계정을 만들면 그때 채우세요.
-#define MQTT_USERNAME   ""
-#define MQTT_PASSWORD   ""
