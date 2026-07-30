@@ -2,6 +2,14 @@
 
 ESP32 기반 **Nook(늘봄)** 스마트 화분 노드 펌웨어.
 
+## 문서
+
+| 문서 | 내용 |
+| --- | --- |
+| [SETUP.md](SETUP.md) | 셋업 전체 흐름 (보드·배선·캘리브레이션·서버 연동) |
+| [ARDUINO-IDE-SETUP.md](ARDUINO-IDE-SETUP.md) | Arduino IDE 설치 체크리스트 (보드 패키지·라이브러리) |
+| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | 실제 겪은 문제와 진단 순서. **값이 웹에 안 뜰 때 여기부터** |
+
 ## 프로젝트 개요
 
 가정용 화분의 **자동급수 및 모니터링**을 담당하는 ESP32 노드입니다.
