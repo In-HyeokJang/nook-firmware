@@ -213,11 +213,19 @@ Arduino IDE Library Manager에서 설치:
 ## TODO
 
 - [x] WiFi + nook-api 연동 (MQTT, 자격증명은 `secrets.h`로 분리) — 2026-07-18
-- [ ] **실기기 검증** — 아직 컴파일/실동작 미확인(개발 PC에 arduino-cli 없음). Arduino IDE에서
-      첫 빌드 확인 후, 실제 브로커 연결·센서 전송·원격 명령 수신을 시리얼 로그로 검증할 것
-- [ ] 실제 화분 흙 캘리브레이션 (raw 범위 측정 후 임계값 재조정)
+- [x] **실기기 검증** — 2026-07-31. 컴파일·업로드·SoftAP 프로비저닝·MQTT 접속·센서 전송까지
+      실기기에서 확인. 웹 대시보드에 온습도 반영 확인.
+- [x] 배선 재배치(DHT22 4→25, 토양 VCC 25→32) 실동작 확인 — 2026-07-31
+      ※ DHT22 VCC를 5V에 물리면 125°C 고정값이 나온다. **반드시 3.3V** ([TROUBLESHOOTING.md](TROUBLESHOOTING.md) 2번)
+- [x] SoftAP SSID 기기별 구분(`Nook-Setup-<id끝4자리>`) — 다대 배포 시 필수
+- [ ] 실제 화분 흙 캘리브레이션 (raw 범위 측정 후 `RAW_DRY`/`RAW_WET` 및 임계값 재조정)
+      → `CALIBRATION_MODE=true` 로 측정. 절차는 [SETUP.md](SETUP.md) 7절
 - [ ] 릴레이 JD-VCC 점퍼캡 제거 + `JD-VCC=5V / VCC=3V3` 분리 배선 (모듈에 3핀 헤더가 있는지 먼저 확인)
-- [ ] 릴레이 IN2(GPIO27) 연결 및 펌프 실동작 테스트 (`PUMP_DRY_RUN=false`)
-- [ ] 배선 재배치(DHT22 4→25, 토양 VCC 25→32, 펌프 26→27) 후 실동작 재확인
-- [ ] CH1 조명 스케줄링 (NTP 기반, 작물별 설정)
+- [ ] 릴레이 IN2(GPIO27) 펌프 실동작 테스트 (`PUMP_DRY_RUN=false`)
+      → **캘리브레이션 완료 후에만.** 토양 0% 상태에서 켜면 급수 조건이 이미 성립해 펌프가 계속 돈다
+- [ ] 원격 급수 명령 수신 검증 — `PUMP_DRY_RUN=true` 상태에서도 시리얼에
+      `[MQTT] 원격 급수 명령 Ns` 가 찍히는지로 명령 경로만 먼저 확인 가능
+- [ ] CH1 조명 스케줄링 (NTP 기반, 작물별 설정) — `updateLight()` 미구현
+- [ ] 배포용 굽기 절차 정리 — 기기마다 `secrets.h` 교체 + **Erase Flash** 후 업로드,
+      포장에 등록 코드와 AP 이름 인쇄 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md) 배포 절)
 - [ ] 서버 `MQTT_ENABLED=true` + EMQX 기동 상태 확인 (꺼져 있으면 명령 발행이 503)
