@@ -19,5 +19,5 @@
 
 // ---------- MQTT 브로커 (EMQX) ----------
 // 서버는 평문 TCP 1883 을 씁니다 (TLS/8883 미설정 — WiFiClientSecure 불필요).
-#define MQTT_BROKER     "54.380.123.77"   // 브로커 호스트 또는 IP
+#define MQTT_BROKER     "54.180.153.37"   // 브로커 호스트 또는 IP
 #define MQTT_PORT       1883
