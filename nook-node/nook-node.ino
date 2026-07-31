@@ -70,10 +70,12 @@ const bool LIGHT_ALWAYS_ON  = true;   // CH1 상시 ON (나중에 스케줄 붙�
 const bool PUMP_DRY_RUN     = true;   // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
 
 // ---------- 캘리브레이션 ----------
-// CALIBRATION_MODE=true로 올려 raw를 직접 읽고 채운다. 0%=DRY, 100%=WET 기준점.
-const int RAW_DRY = 4095;   // 공기 중 (측정 완료)
-const int RAW_WET = 1450;   // 물속   (측정 완료)
-// ※ 흙에 꽂은 실제 값 확인 후 아래 임계치 재조정 필요
+// 0%=RAW_DRY, 100%=RAW_WET 기준점. CALIBRATION_MODE=true로 올려 실측한 값으로 채운다.
+//
+// ★ 반드시 "실제 화분 흙" 기준이어야 한다. 공기/물속 값을 그대로 두면 흙에서의 판정이
+//   어긋나 물이 넘친다. 측정 절차는 아래 calibrationTick() 주석 참고.
+const int RAW_DRY = 4095;   // 바싹 마른 흙  ※ 현재 값은 공기 기준 — 흙으로 재측정 필요
+const int RAW_WET = 1450;   // 방금 물 준 흙 ※ 현재 값은 물속 기준 — 흙으로 재측정 필요
 
 // ---------- 급수 정책 ----------
 const int MOISTURE_ON  = 30;   // 이 % 미만이면 급수
@@ -154,6 +156,42 @@ int rawToPercent(int raw) {
 
 bool isSoilSane(int raw) { return raw > 20; }   // 합선/단선만 필터
 
+// ================= 캘리브레이션 보조 =================
+// CALIBRATION_MODE=true일 때 1초마다 호출된다. 펌프 신호는 절대 나가지 않는다(측정 중 급수 방지).
+//
+// 측정 절차
+//   1) 프로브를 "바싹 마른 흙"에 꽂고 값이 안정될 때까지 기다린다 → 그 raw 가 RAW_DRY
+//   2) 물을 충분히 주고 다시 안정될 때까지 기다린다              → 그 raw 가 RAW_WET
+//   3) 위 두 값을 RAW_DRY / RAW_WET 에 넣고 CALIBRATION_MODE=false 로 되돌린다
+//   4) 그 상태에서 % 가 상식적으로 나오는지 확인한 뒤 PUMP_DRY_RUN=false
+//
+// 출력의 min/max 는 부팅 후 관측된 극값이라 1)~2)를 연속으로 하면 그대로 후보값이 된다.
+// 판정 문구는 "지금 기준값이라면 펌프가 어떻게 동작할지"를 미리 보여준다.
+int calMin = 4095;
+int calMax = 0;
+
+void calibrationTick() {
+  int raw = readSoilRaw();
+  if (raw < calMin) calMin = raw;
+  if (raw > calMax) calMax = raw;
+
+  if (!isSoilSane(raw)) {
+    Serial.printf("raw %4d  ->  센서 이상(합선/단선 의심)   관측 min %4d / max %4d\n",
+                  raw, calMin, calMax);
+    delay(1000);
+    return;
+  }
+
+  int pct = rawToPercent(raw);
+  const char* verdict = (pct <  MOISTURE_ON)  ? "급수 ON 구간"
+                      : (pct >= MOISTURE_OFF) ? "급수 정지 구간"
+                                              : "유지 구간";
+
+  Serial.printf("raw %4d  ->  %3d%%   [%s]   관측 min %4d / max %4d\n",
+                raw, pct, verdict, calMin, calMax);
+  delay(1000);
+}
+
 // ================= 급수 판단 =================
 void updatePump(int percent, bool soilOk) {
   if (!soilOk) { pumpStop("센서 이상"); return; }          // 안전장치 1
@@ -168,18 +206,32 @@ void updatePump(int percent, bool soilOk) {
 }
 
 // ================= 네트워크: WiFi (SoftAP 프로비저닝) =================
-// 저장된 WiFi 자격증명이 있으면 STA로 자동접속, 없으면 SoftAP(Nook-Setup) 캡티브 포털을 연다.
+// SoftAP SSID는 기기마다 달라야 한다. 한 공간에 여러 대를 설치하면 폰의 WiFi 목록에
+// 같은 이름이 여러 개 떠서 어느 기기를 설정하는지 알 수 없기 때문이다.
+// DEVICE_ID 끝 4자리를 접미사로 붙인다.  예: Nook-Setup-5f67
+//   → 이 4자리는 관리자 발급 목록의 device id 끝과 같으므로, 포장 라벨에 인쇄해 두면
+//     사용자가 "본인 기기 번호"와 대조해 고를 수 있다.
+char apSsid[32];
+
+void buildApSsid() {
+  const size_t n = strlen(DEVICE_ID);
+  const char* tail = (n >= 4) ? (DEVICE_ID + n - 4) : DEVICE_ID;
+  snprintf(apSsid, sizeof(apSsid), "Nook-Setup-%s", tail);
+}
+
+// 저장된 WiFi 자격증명이 있으면 STA로 자동접속, 없으면 SoftAP 캡티브 포털을 연다.
 // non-blocking: 포털 대기 중에도 loop()의 로컬 급수 로직이 멈추지 않는다.
 void wifiSetup() {
+  buildApSsid();
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);         // WiFi 끊기면 자동 재연결(무인 동작 — 라우터 재부팅 등)
   wm.setConfigPortalBlocking(false);   // 포털을 백그라운드로 — 로컬 급수 방해 금지
   wm.setConfigPortalTimeout(0);        // 설정 완료 전까지 포털 유지
 
-  if (wm.autoConnect("Nook-Setup")) {
+  if (wm.autoConnect(apSsid)) {
     Serial.printf("[WiFi] 연결됨. IP=%s\n", WiFi.localIP().toString().c_str());
   } else {
-    Serial.println("[WiFi] 설정 포털 열림(SSID: Nook-Setup). 폰으로 접속해 집 WiFi를 입력하세요.");
+    Serial.printf("[WiFi] 설정 포털 열림(SSID: %s). 폰으로 접속해 집 WiFi를 입력하세요.\n", apSsid);
     Serial.println("       (설정 전까지 오프라인 로컬 급수로 계속 동작합니다.)");
   }
 }
@@ -314,20 +366,25 @@ void setup() {
 
   Serial.println("== Nook 노드 시작 ==");
   Serial.printf("기기 토픽: nook/%s/*\n", DEVICE_ID);
+  Serial.printf("설정용 AP 이름: %s   <- 포장 라벨에 인쇄할 값\n", apSsid);
   Serial.printf("CH1 조명 (IN1/GPIO%d): %s\n", PIN_RELAY_LIGHT, LIGHT_ALWAYS_ON ? "상시 ON" : "스케줄");
   Serial.printf("CH2 펌프 (IN2/GPIO%d): %s\n", PIN_RELAY_PUMP, PUMP_DRY_RUN ? "모의 모드" : "실제 동작");
   Serial.printf("토양센서 (AO/GPIO%d, PWR/GPIO%d)\n", PIN_SOIL_AO, PIN_SOIL_PWR);
   Serial.printf("DHT22   (DATA/GPIO%d)\n", PIN_DHT);
   Serial.printf("급수 기준: %d%% 미만 -> ON / %d%% 이상 -> OFF\n", MOISTURE_ON, MOISTURE_OFF);
+  Serial.printf("토양 기준점: RAW_DRY=%d (0%%) / RAW_WET=%d (100%%)\n", RAW_DRY, RAW_WET);
   if (PUMP_DRY_RUN) Serial.println("!! PUMP_DRY_RUN=true — 펌프 신호가 나가지 않습니다. 배선 확정 후 false로 되돌리세요.");
+  if (CALIBRATION_MODE) {
+    Serial.println("!! CALIBRATION_MODE=true — 토양 raw/% 만 출력하고 급수·전송 로직은 정지합니다.");
+    Serial.println("   마른 흙 -> RAW_DRY, 물 준 흙 -> RAW_WET 로 채운 뒤 false 로 되돌리세요.");
+  }
   printPinMap();
 }
 
 void loop() {
   // --- 재캘리브레이션용 ---
   if (CALIBRATION_MODE) {
-    Serial.printf("soil raw = %4d\n", readSoilRaw());
-    delay(1000);
+    calibrationTick();
     return;
   }
 
