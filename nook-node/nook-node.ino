@@ -70,10 +70,12 @@ const bool LIGHT_ALWAYS_ON  = true;   // CH1 상시 ON (나중에 스케줄 붙�
 const bool PUMP_DRY_RUN     = true;   // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
 
 // ---------- 캘리브레이션 ----------
-// CALIBRATION_MODE=true로 올려 raw를 직접 읽고 채운다. 0%=DRY, 100%=WET 기준점.
-const int RAW_DRY = 4095;   // 공기 중 (측정 완료)
-const int RAW_WET = 1450;   // 물속   (측정 완료)
-// ※ 흙에 꽂은 실제 값 확인 후 아래 임계치 재조정 필요
+// 0%=RAW_DRY, 100%=RAW_WET 기준점. CALIBRATION_MODE=true로 올려 실측한 값으로 채운다.
+//
+// ★ 반드시 "실제 화분 흙" 기준이어야 한다. 공기/물속 값을 그대로 두면 흙에서의 판정이
+//   어긋나 물이 넘친다. 측정 절차는 아래 calibrationTick() 주석 참고.
+const int RAW_DRY = 4095;   // 바싹 마른 흙  ※ 현재 값은 공기 기준 — 흙으로 재측정 필요
+const int RAW_WET = 1450;   // 방금 물 준 흙 ※ 현재 값은 물속 기준 — 흙으로 재측정 필요
 
 // ---------- 급수 정책 ----------
 const int MOISTURE_ON  = 30;   // 이 % 미만이면 급수
@@ -153,6 +155,42 @@ int rawToPercent(int raw) {
 }
 
 bool isSoilSane(int raw) { return raw > 20; }   // 합선/단선만 필터
+
+// ================= 캘리브레이션 보조 =================
+// CALIBRATION_MODE=true일 때 1초마다 호출된다. 펌프 신호는 절대 나가지 않는다(측정 중 급수 방지).
+//
+// 측정 절차
+//   1) 프로브를 "바싹 마른 흙"에 꽂고 값이 안정될 때까지 기다린다 → 그 raw 가 RAW_DRY
+//   2) 물을 충분히 주고 다시 안정될 때까지 기다린다              → 그 raw 가 RAW_WET
+//   3) 위 두 값을 RAW_DRY / RAW_WET 에 넣고 CALIBRATION_MODE=false 로 되돌린다
+//   4) 그 상태에서 % 가 상식적으로 나오는지 확인한 뒤 PUMP_DRY_RUN=false
+//
+// 출력의 min/max 는 부팅 후 관측된 극값이라 1)~2)를 연속으로 하면 그대로 후보값이 된다.
+// 판정 문구는 "지금 기준값이라면 펌프가 어떻게 동작할지"를 미리 보여준다.
+int calMin = 4095;
+int calMax = 0;
+
+void calibrationTick() {
+  int raw = readSoilRaw();
+  if (raw < calMin) calMin = raw;
+  if (raw > calMax) calMax = raw;
+
+  if (!isSoilSane(raw)) {
+    Serial.printf("raw %4d  ->  센서 이상(합선/단선 의심)   관측 min %4d / max %4d\n",
+                  raw, calMin, calMax);
+    delay(1000);
+    return;
+  }
+
+  int pct = rawToPercent(raw);
+  const char* verdict = (pct <  MOISTURE_ON)  ? "급수 ON 구간"
+                      : (pct >= MOISTURE_OFF) ? "급수 정지 구간"
+                                              : "유지 구간";
+
+  Serial.printf("raw %4d  ->  %3d%%   [%s]   관측 min %4d / max %4d\n",
+                raw, pct, verdict, calMin, calMax);
+  delay(1000);
+}
 
 // ================= 급수 판단 =================
 void updatePump(int percent, bool soilOk) {
@@ -319,15 +357,19 @@ void setup() {
   Serial.printf("토양센서 (AO/GPIO%d, PWR/GPIO%d)\n", PIN_SOIL_AO, PIN_SOIL_PWR);
   Serial.printf("DHT22   (DATA/GPIO%d)\n", PIN_DHT);
   Serial.printf("급수 기준: %d%% 미만 -> ON / %d%% 이상 -> OFF\n", MOISTURE_ON, MOISTURE_OFF);
+  Serial.printf("토양 기준점: RAW_DRY=%d (0%%) / RAW_WET=%d (100%%)\n", RAW_DRY, RAW_WET);
   if (PUMP_DRY_RUN) Serial.println("!! PUMP_DRY_RUN=true — 펌프 신호가 나가지 않습니다. 배선 확정 후 false로 되돌리세요.");
+  if (CALIBRATION_MODE) {
+    Serial.println("!! CALIBRATION_MODE=true — 토양 raw/% 만 출력하고 급수·전송 로직은 정지합니다.");
+    Serial.println("   마른 흙 -> RAW_DRY, 물 준 흙 -> RAW_WET 로 채운 뒤 false 로 되돌리세요.");
+  }
   printPinMap();
 }
 
 void loop() {
   // --- 재캘리브레이션용 ---
   if (CALIBRATION_MODE) {
-    Serial.printf("soil raw = %4d\n", readSoilRaw());
-    delay(1000);
+    calibrationTick();
     return;
   }
 
