@@ -6,6 +6,7 @@ ESP32 기반 **Nook(늘봄)** 스마트 화분 노드 펌웨어.
 
 | 문서 | 내용 |
 | --- | --- |
+| [USER-GUIDE.md](USER-GUIDE.md) | **기기를 받은 사용자용** 설명서 (휴대폰으로 WiFi 등록 → 웹 등록) |
 | [SETUP.md](SETUP.md) | 셋업 전체 흐름 (보드·배선·캘리브레이션·서버 연동) |
 | [ARDUINO-IDE-SETUP.md](ARDUINO-IDE-SETUP.md) | Arduino IDE 설치 체크리스트 (보드 패키지·라이브러리) |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | 실제 겪은 문제와 진단 순서. **값이 웹에 안 뜰 때 여기부터** |
