@@ -206,18 +206,32 @@ void updatePump(int percent, bool soilOk) {
 }
 
 // ================= 네트워크: WiFi (SoftAP 프로비저닝) =================
-// 저장된 WiFi 자격증명이 있으면 STA로 자동접속, 없으면 SoftAP(Nook-Setup) 캡티브 포털을 연다.
+// SoftAP SSID는 기기마다 달라야 한다. 한 공간에 여러 대를 설치하면 폰의 WiFi 목록에
+// 같은 이름이 여러 개 떠서 어느 기기를 설정하는지 알 수 없기 때문이다.
+// DEVICE_ID 끝 4자리를 접미사로 붙인다.  예: Nook-Setup-5f67
+//   → 이 4자리는 관리자 발급 목록의 device id 끝과 같으므로, 포장 라벨에 인쇄해 두면
+//     사용자가 "본인 기기 번호"와 대조해 고를 수 있다.
+char apSsid[32];
+
+void buildApSsid() {
+  const size_t n = strlen(DEVICE_ID);
+  const char* tail = (n >= 4) ? (DEVICE_ID + n - 4) : DEVICE_ID;
+  snprintf(apSsid, sizeof(apSsid), "Nook-Setup-%s", tail);
+}
+
+// 저장된 WiFi 자격증명이 있으면 STA로 자동접속, 없으면 SoftAP 캡티브 포털을 연다.
 // non-blocking: 포털 대기 중에도 loop()의 로컬 급수 로직이 멈추지 않는다.
 void wifiSetup() {
+  buildApSsid();
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);         // WiFi 끊기면 자동 재연결(무인 동작 — 라우터 재부팅 등)
   wm.setConfigPortalBlocking(false);   // 포털을 백그라운드로 — 로컬 급수 방해 금지
   wm.setConfigPortalTimeout(0);        // 설정 완료 전까지 포털 유지
 
-  if (wm.autoConnect("Nook-Setup")) {
+  if (wm.autoConnect(apSsid)) {
     Serial.printf("[WiFi] 연결됨. IP=%s\n", WiFi.localIP().toString().c_str());
   } else {
-    Serial.println("[WiFi] 설정 포털 열림(SSID: Nook-Setup). 폰으로 접속해 집 WiFi를 입력하세요.");
+    Serial.printf("[WiFi] 설정 포털 열림(SSID: %s). 폰으로 접속해 집 WiFi를 입력하세요.\n", apSsid);
     Serial.println("       (설정 전까지 오프라인 로컬 급수로 계속 동작합니다.)");
   }
 }
@@ -352,6 +366,7 @@ void setup() {
 
   Serial.println("== Nook 노드 시작 ==");
   Serial.printf("기기 토픽: nook/%s/*\n", DEVICE_ID);
+  Serial.printf("설정용 AP 이름: %s   <- 포장 라벨에 인쇄할 값\n", apSsid);
   Serial.printf("CH1 조명 (IN1/GPIO%d): %s\n", PIN_RELAY_LIGHT, LIGHT_ALWAYS_ON ? "상시 ON" : "스케줄");
   Serial.printf("CH2 펌프 (IN2/GPIO%d): %s\n", PIN_RELAY_PUMP, PUMP_DRY_RUN ? "모의 모드" : "실제 동작");
   Serial.printf("토양센서 (AO/GPIO%d, PWR/GPIO%d)\n", PIN_SOIL_AO, PIN_SOIL_PWR);
