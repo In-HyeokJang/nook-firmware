@@ -65,9 +65,10 @@ DHT dht(PIN_DHT, DHTTYPE);
 // ---------- 운영 스위치 ----------
 const bool CALIBRATION_MODE = false;  // true면 soil raw 값만 1초마다 출력하고 나머지 로직 정지
 const bool LIGHT_ALWAYS_ON  = true;   // CH1 상시 ON (나중에 스케줄 붙이면 false)
-// ★ 배선 재배치(DHT 4→25 / 토양PWR 25→32 / 펌프 26→27) 중이라 true로 올려둠.
-//   배선 확정 + 부팅 핀맵 확인 + 흙 캘리브레이션까지 끝낸 뒤 false로 되돌릴 것.
-const bool PUMP_DRY_RUN     = true;   // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
+// ★ 실제 급수 활성화됨. 되돌리려면 true.
+//   플래그만 뒤집으면 위험하므로 아래 3중 안전장치를 같이 넣었다(updatePump 참고):
+//     (1) 공기/미장착 감지  (2) 부팅 유예  (3) 무효 급수 잠금
+const bool PUMP_DRY_RUN     = false;  // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
 
 // ---------- 캘리브레이션 ----------
 // 0%=RAW_DRY, 100%=RAW_WET 기준점. CALIBRATION_MODE=true로 올려 실측한 값으로 채운다.
@@ -85,6 +86,25 @@ const unsigned long PUMP_HARD_MAX_MS = 30UL * 1000;        // 원격 명령도 �
 const unsigned long PUMP_COOLDOWN    = 30UL * 60 * 1000;   // 급수 후 30분 대기
 const unsigned long READ_INTERVAL    = 5000;               // 측정 주기 5초
 
+// ---------- 급수 안전장치 ----------
+// ★ 실제 펌프를 돌리는 순간부터 "센서가 틀렸을 때 무슨 일이 나는가"가 실제 사고가 된다.
+//   아래 셋은 전부 그 대비다. 하나라도 빼면 물이 넘치거나 펌프가 탄다.
+
+// (1) 프로브가 흙에 안 꽂혔거나 선이 빠지면 raw 가 풀스케일에 붙는다. 이때 %는 0으로
+//     읽혀 급수 조건(30% 미만)이 영구히 성립하고, 물을 줘도 %가 안 올라 무한 반복된다.
+//     RAW_DRY 와 별개인 "절대 raw" 기준이어야 한다(캘리브레이션 값이 바뀌어도 유효하도록).
+//     ※ 캘리브레이션에서 마른 흙 raw 가 이 값보다 높게 나오면 이 상수를 그만큼 올릴 것.
+const int SOIL_RAW_AIR = 4000;
+
+// (2) 부팅 직후엔 토양센서가 아직 안정되지 않았다. 그 값으로 급수를 시작하지 않는다.
+const unsigned long BOOT_GRACE_MS = 60UL * 1000;
+
+// (3) 물통이 비었거나 호스가 빠지면 급수를 해도 토양%가 오르지 않는다. 그대로 두면
+//     쿨다운마다 펌프가 공회전해 모터가 탄다. 쿨다운이 끝나 "다시 급수할까"를 판단하는
+//     시점이 곧 "직전 급수가 먹혔나"를 볼 시점이므로, 그 자리에서 상승폭을 확인한다.
+const int PUMP_RISE_MIN_PCT = 3;   // 직전 급수 대비 최소 이만큼은 올라야 "효과 있음"
+const int PUMP_FAIL_LIMIT   = 3;   // 연속 무효 급수 N회면 자동급수 잠금(원격 급수로 해제)
+
 // ---------- 네트워크 정책 ----------
 const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
 const unsigned long MQTT_RETRY_MS   = 3000;          // MQTT 재접속 시도 간격
@@ -98,6 +118,11 @@ const char* TOPIC_COMMAND = "nook/" DEVICE_ID "/command";
 unsigned long lastRead = 0, pumpStartAt = 0, pumpEndedAt = 0, lastSend = 0, lastMqttTry = 0;
 bool pumpOn = false;
 unsigned long pumpRunMs = PUMP_MAX_MS;   // 이번 급수의 최대 지속시간(원격 명령이 덮어씀)
+
+// 무효 급수 감시 — 직전 자동급수 시작 시점의 토양%를 들고 있다가 쿨다운 후 비교한다.
+int  pctAtPumpStart = -1;      // -1 = 비교할 직전 급수 없음
+int  pumpFailStreak = 0;       // 연속 무효 급수 횟수
+bool pumpLockout    = false;   // true면 자동급수 정지(원격 급수 명령이 해제)
 
 // 마지막 측정값 — 전송 시점에 사용 (측정 5초 / 전송 30초라 분리 보관)
 float lastT = NAN, lastH = NAN;
@@ -154,7 +179,9 @@ int rawToPercent(int raw) {
   return (int)constrain(map(raw, RAW_DRY, RAW_WET, 0, 100), 0, 100);
 }
 
-bool isSoilSane(int raw) { return raw > 20; }   // 합선/단선만 필터
+// 아래(합선)와 위(공기/미장착·단선)를 모두 막는다. 위쪽 상한이 없으면 프로브가 빠졌을 때
+// 0%로 읽혀 자동급수가 영구히 성립한다 — 실제 펌프를 돌리는 이상 이쪽이 더 위험하다.
+bool isSoilSane(int raw) { return raw > 20 && raw < SOIL_RAW_AIR; }
 
 // ================= 캘리브레이션 보조 =================
 // CALIBRATION_MODE=true일 때 1초마다 호출된다. 펌프 신호는 절대 나가지 않는다(측정 중 급수 방지).
@@ -176,8 +203,10 @@ void calibrationTick() {
   if (raw > calMax) calMax = raw;
 
   if (!isSoilSane(raw)) {
-    Serial.printf("raw %4d  ->  센서 이상(합선/단선 의심)   관측 min %4d / max %4d\n",
-                  raw, calMin, calMax);
+    // 어느 쪽 한계에 걸렸는지 구분해서 알려준다 — 원인이 정반대라 진단이 달라진다.
+    const char* why = (raw >= SOIL_RAW_AIR) ? "공기 중/미장착·단선 의심" : "합선 의심";
+    Serial.printf("raw %4d  ->  센서 이상(%s)   관측 min %4d / max %4d\n",
+                  raw, why, calMin, calMax);
     delay(1000);
     return;
   }
@@ -193,16 +222,49 @@ void calibrationTick() {
 }
 
 // ================= 급수 판단 =================
+// 정지 조건은 전부 먼저 본다 — "못 켜는 이유"보다 "꺼야 하는 이유"가 항상 우선이다.
 void updatePump(int percent, bool soilOk) {
-  if (!soilOk) { pumpStop("센서 이상"); return; }          // 안전장치 1
+  // [정지 1] 센서를 못 믿으면 급수도 못 믿는다. 공기/합선 모두 여기서 걸린다.
+  if (!soilOk) { pumpStop("센서 이상"); return; }
 
   if (pumpOn) {
-    if (millis() - pumpStartAt >= pumpRunMs) { pumpStop("최대시간 도달"); return; }  // 안전장치 2
+    // [정지 2] 최대시간 — 다른 모든 판단이 실패해도 이건 반드시 걸린다
+    if (millis() - pumpStartAt >= pumpRunMs) { pumpStop("최대시간 도달"); return; }
+    // [정지 3] 목표 도달. 물이 프로브까지 스미는 데 시간이 걸려 보통은 최대시간이 먼저다.
     if (percent >= MOISTURE_OFF) { pumpStop("목표 도달"); return; }
-  } else {
-    if (pumpEndedAt != 0 && millis() - pumpEndedAt < PUMP_COOLDOWN) return;        // 안전장치 3
-    if (percent < MOISTURE_ON) pumpStart(PUMP_MAX_MS);
+    return;
   }
+
+  // ---- 여기부터는 "자동급수를 새로 시작할까" 판단 ----
+  if (pumpLockout) return;                    // 무효 급수로 잠김 — 원격 명령이 풀어준다
+  if (millis() < BOOT_GRACE_MS) return;       // 부팅 직후 센서 안정화 대기
+  if (pumpEndedAt != 0 && millis() - pumpEndedAt < PUMP_COOLDOWN) return;   // 쿨다운
+
+  if (percent >= MOISTURE_ON) {               // 충분히 젖어 있음 = 직전 급수가 먹혔다
+    pumpFailStreak = 0;
+    pctAtPumpStart = -1;                      // 다음 급수는 새 기준으로 판정
+    return;
+  }
+
+  // 쿨다운이 끝났는데도 여전히 마르다. 직전 급수가 효과가 있었는지 지금 판정한다.
+  if (pctAtPumpStart >= 0) {
+    if (percent < pctAtPumpStart + PUMP_RISE_MIN_PCT) {
+      pumpFailStreak++;
+      Serial.printf("!! 급수 효과 없음 (%d%% -> %d%%, %d/%d회)\n",
+                    pctAtPumpStart, percent, pumpFailStreak, PUMP_FAIL_LIMIT);
+      if (pumpFailStreak >= PUMP_FAIL_LIMIT) {
+        pumpLockout = true;
+        Serial.println("!! 자동급수 잠금 — 물통이 비었거나 호스가 빠졌는지 확인하세요.");
+        Serial.println("   (펌프 공회전 방지. 원격 급수 명령 또는 재부팅으로 해제됩니다.)");
+        return;
+      }
+    } else {
+      pumpFailStreak = 0;                     // 오르긴 올랐다 = 급수 경로는 살아 있다
+    }
+  }
+
+  pctAtPumpStart = percent;
+  pumpStart(PUMP_MAX_MS);
 }
 
 // ================= 네트워크: WiFi (SoftAP 프로비저닝) =================
@@ -253,6 +315,12 @@ void onCommand(char* topic, byte* payload, unsigned int len) {
     dur = constrain(dur, 1, (int)(PUMP_HARD_MAX_MS / 1000));
     unsigned long ms = (unsigned long)dur * 1000UL;
     Serial.printf("[MQTT] 원격 급수 명령 %ds\n", dur);
+    // 원격 급수는 곧 "사람이 물통을 채우고 직접 누른 것"이므로 무효 급수 잠금을 해제한다.
+    // 여전히 물이 없다면 다음 3회 무효 급수에서 다시 잠기므로 안전하다.
+    if (pumpLockout) {
+      pumpLockout = false; pumpFailStreak = 0; pctAtPumpStart = -1;
+      Serial.println("[MQTT] 자동급수 잠금 해제 (원격 급수 요청)");
+    }
     pumpStart(ms);                   // 원격은 쿨다운 무시(사용자 의도). pumpOn이면 무시됨.
   } else if (strcmp(action, "light_on") == 0) {
     Serial.println("[MQTT] 원격 조명 ON");
@@ -373,7 +441,13 @@ void setup() {
   Serial.printf("DHT22   (DATA/GPIO%d)\n", PIN_DHT);
   Serial.printf("급수 기준: %d%% 미만 -> ON / %d%% 이상 -> OFF\n", MOISTURE_ON, MOISTURE_OFF);
   Serial.printf("토양 기준점: RAW_DRY=%d (0%%) / RAW_WET=%d (100%%)\n", RAW_DRY, RAW_WET);
-  if (PUMP_DRY_RUN) Serial.println("!! PUMP_DRY_RUN=true — 펌프 신호가 나가지 않습니다. 배선 확정 후 false로 되돌리세요.");
+  Serial.printf("급수 안전장치: 부팅유예 %lu초 / 공기감지 raw>=%d / 무효급수 %d회면 자동급수 잠금\n",
+                BOOT_GRACE_MS / 1000, SOIL_RAW_AIR, PUMP_FAIL_LIMIT);
+  if (PUMP_DRY_RUN) {
+    Serial.println("!! PUMP_DRY_RUN=true — 펌프 신호가 나가지 않습니다. 배선 확정 후 false로 되돌리세요.");
+  } else {
+    Serial.println("!! 실제 급수 활성화 — 첫 동작은 펌프 흡입구를 물그릇에 두고 지켜보세요.");
+  }
   if (CALIBRATION_MODE) {
     Serial.println("!! CALIBRATION_MODE=true — 토양 raw/% 만 출력하고 급수·전송 로직은 정지합니다.");
     Serial.println("   마른 흙 -> RAW_DRY, 물 준 흙 -> RAW_WET 로 채운 뒤 false 로 되돌리세요.");
@@ -429,12 +503,17 @@ void loop() {
   if (isnan(h) || isnan(t)) Serial.print("[DHT22] 읽기 실패   ");
   else                      Serial.printf("[대기] %.1f°C / %.1f%%   ", t, h);
 
-  if (soilOk) Serial.printf("[토양] %d%% (raw %d)   ", percent, raw);
-  else        Serial.printf("[토양] 이상 (raw %d)   ", raw);
+  if (soilOk)                    Serial.printf("[토양] %d%% (raw %d)   ", percent, raw);
+  else if (raw >= SOIL_RAW_AIR)  Serial.printf("[토양] 공기중/미장착 (raw %d)   ", raw);
+  else                           Serial.printf("[토양] 이상 (raw %d)   ", raw);
 
+  // 펌프가 왜 안 도는지가 로그에서 바로 보여야 현장에서 진단할 수 있다.
+  const char* pumpState = pumpOn      ? "ON"
+                        : pumpLockout ? "OFF (잠금)"
+                                      : "OFF";
   Serial.printf("[CH1] %s   [펌프] %s\n",
                 digitalRead(PIN_RELAY_LIGHT) == LOW ? "ON" : "OFF",
-                pumpOn ? "ON" : "OFF");
+                pumpState);
 
   updatePump(percent, soilOk);
 }
