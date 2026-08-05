@@ -63,12 +63,19 @@ static_assert(notFlashPin(PIN_RELAY_LIGHT) && notFlashPin(PIN_RELAY_PUMP)
 DHT dht(PIN_DHT, DHTTYPE);
 
 // ---------- 운영 스위치 ----------
-const bool CALIBRATION_MODE = false;  // true면 soil raw 값만 1초마다 출력하고 나머지 로직 정지
+// ★★ 지금은 "캘리브레이션 대기" 상태다. 아래 4단계를 끝내야 펌프가 다시 무장된다. ★★
+//
+//   1) 이 상태 그대로 플래시하고 시리얼(115200)을 연다
+//   2) 바싹 마른 흙 raw / 충분히 물 준 흙 raw 를 관측 → RAW_DRY / RAW_WET 에 기입
+//   3) SOIL_RAW_AIR 를 새 RAW_DRY 보다 크게 조정 (아래 static_assert 가 강제한다)
+//   4) CALIBRATION_MODE=false, PUMP_DRY_RUN=false 로 내리고 다시 플래시
+//
+//   왜 되돌렸나: RAW_DRY=4095/RAW_WET=1450 은 공기·물속 기준이라 흙에서의 눈금이 미지수다.
+//   raw 3302~3999 구간에서는 자동급수가 정상 발화하므로 "눈금을 모르는 채 무장된 펌프"
+//   상태였다. 눈금을 모르는 동안에는 펌프를 내려두는 쪽이 항상 옳다.
+const bool CALIBRATION_MODE = true;   // true면 soil raw 값만 1초마다 출력하고 나머지 로직 정지
 const bool LIGHT_ALWAYS_ON  = true;   // CH1 상시 ON (나중에 스케줄 붙이면 false)
-// ★ 실제 급수 활성화됨. 되돌리려면 true.
-//   플래그만 뒤집으면 위험하므로 아래 3중 안전장치를 같이 넣었다(updatePump 참고):
-//     (1) 공기/미장착 감지  (2) 부팅 유예  (3) 무효 급수 잠금
-const bool PUMP_DRY_RUN     = false;  // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
+const bool PUMP_DRY_RUN     = true;   // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
 
 // ---------- 캘리브레이션 ----------
 // 0%=RAW_DRY, 100%=RAW_WET 기준점. CALIBRATION_MODE=true로 올려 실측한 값으로 채운다.
@@ -96,6 +103,14 @@ const unsigned long READ_INTERVAL    = 5000;               // 측정 주기 5초
 //     ※ 캘리브레이션에서 마른 흙 raw 가 이 값보다 높게 나오면 이 상수를 그만큼 올릴 것.
 const int SOIL_RAW_AIR = 4000;
 
+// SOIL_RAW_AIR 는 "가장 마른 흙"과 "공기" 사이에 있어야 한다. RAW_DRY 보다 작으면 마른 흙을
+// 공기로 오진해 자동급수가 영영 안 나간다 — 조용히 죽는 고장이라 컴파일 타임에 막는다.
+// 지금은 RAW_DRY(4095) > SOIL_RAW_AIR(4000) 이라 이 조건이 깨져 있다. CALIBRATION_MODE 인
+// 동안만 통과시키는 이유는, 이 조건을 고칠 실측값을 얻으려면 먼저 그 모드로 플래시해야 하기
+// 때문이다(캘리브레이션 모드에서는 급수 로직 자체가 돌지 않으므로 오진해도 무해).
+static_assert(CALIBRATION_MODE || SOIL_RAW_AIR > RAW_DRY,
+              "SOIL_RAW_AIR must exceed RAW_DRY: recalibrate in soil and raise it before arming the pump");
+
 // (2) 부팅 직후엔 토양센서가 아직 안정되지 않았다. 그 값으로 급수를 시작하지 않는다.
 const unsigned long BOOT_GRACE_MS = 60UL * 1000;
 
@@ -104,6 +119,17 @@ const unsigned long BOOT_GRACE_MS = 60UL * 1000;
 //     시점이 곧 "직전 급수가 먹혔나"를 볼 시점이므로, 그 자리에서 상승폭을 확인한다.
 const int PUMP_RISE_MIN_PCT = 3;   // 직전 급수 대비 최소 이만큼은 올라야 "효과 있음"
 const int PUMP_FAIL_LIMIT   = 3;   // 연속 무효 급수 N회면 자동급수 잠금(원격 급수로 해제)
+
+// (4) 롤링 듀티 상한 — 위 세 장치는 전부 토양센서 판독이 맞다는 전제 위에 서 있다.
+//     눈금이 또 틀리면 셋 다 같이 무너진다. 이 상한만은 센서와 무관하게 "단위 시간당 나간
+//     물의 총량"만 보므로, 캘리브레이션이 틀려도 살아남는 마지막 방어선이다.
+//     소스(자동/원격/스케줄)를 구분하지 않고 전부 합산한다.
+//     초과 시 거부가 아니라 "남은 예산만큼 잘라서" 돌린다 — 물을 아예 못 주는 것보다 낫다.
+const unsigned long DUTY_WINDOW_1H   = 60UL * 60 * 1000;
+const unsigned long DUTY_BUDGET_1H   = 60UL * 1000;         // 1시간에 총 60초
+const unsigned long DUTY_WINDOW_24H  = 24UL * 60 * 60 * 1000;
+const unsigned long DUTY_BUDGET_24H  = 240UL * 1000;        // 24시간에 총 240초
+const int DUTY_LOG_N = 32;   // 24시간 창을 덮기에 충분(쿨다운 30분이면 최대 48회지만 실사용은 훨씬 적음)
 
 // ---------- 네트워크 정책 ----------
 const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
@@ -124,6 +150,12 @@ int  pctAtPumpStart = -1;      // -1 = 비교할 직전 급수 없음
 int  pumpFailStreak = 0;       // 연속 무효 급수 횟수
 bool pumpLockout    = false;   // true면 자동급수 정지(원격 급수 명령이 해제)
 
+// 롤링 듀티 이력 — 링버퍼. 전원이 끊기면 초기화된다(RAM). 리셋 루프가 관측되면 NVS로 승격할 것.
+struct PumpRun { unsigned long at; unsigned long ms; };
+PumpRun dutyLog[DUTY_LOG_N];
+int dutyHead = 0;   // 다음에 쓸 칸
+int dutyCur  = -1;  // 지금 돌고 있는 급수가 기록된 칸 (정지 시 실제 시간으로 정정)
+
 // 마지막 측정값 — 전송 시점에 사용 (측정 5초 / 전송 30초라 분리 보관)
 float lastT = NAN, lastH = NAN;
 int   lastPercent = -1;
@@ -143,11 +175,52 @@ void updateLight() {
 }
 
 // ================= 펌프 =================
+// 최근 window 안에 나간 급수 시간의 총합. millis() 오버플로(약 49일)는 unsigned 뺄셈이
+// 알아서 처리하므로 창 길이가 49일 미만이면 그대로 안전하다.
+unsigned long dutyUsed(unsigned long window) {
+  unsigned long now = millis(), sum = 0;
+  for (int i = 0; i < DUTY_LOG_N; i++) {
+    if (dutyLog[i].ms == 0) continue;
+    if (now - dutyLog[i].at < window) sum += dutyLog[i].ms;
+  }
+  return sum;
+}
+
+// 두 창(1시간/24시간) 중 더 빡빡한 쪽의 남은 예산.
+unsigned long dutyRemaining() {
+  unsigned long u1 = dutyUsed(DUTY_WINDOW_1H);
+  unsigned long u24 = dutyUsed(DUTY_WINDOW_24H);
+  unsigned long r1  = (u1  >= DUTY_BUDGET_1H)  ? 0 : DUTY_BUDGET_1H  - u1;
+  unsigned long r24 = (u24 >= DUTY_BUDGET_24H) ? 0 : DUTY_BUDGET_24H - u24;
+  return r1 < r24 ? r1 : r24;
+}
+
 // runMs: 이번 급수의 최대 지속시간. 자동급수는 PUMP_MAX_MS, 원격은 요청 duration(단 HARD 상한).
+// 어떤 경로로 들어오든 마지막에 듀티 예산으로 한 번 더 잘린다.
 void pumpStart(unsigned long runMs) {
   if (pumpOn) return;
+
+  unsigned long budget = dutyRemaining();
+  if (budget == 0) {
+    Serial.printf("!! 급수 거부 — 듀티 예산 소진 (1h %lu/%lus, 24h %lu/%lus)\n",
+                  dutyUsed(DUTY_WINDOW_1H) / 1000, DUTY_BUDGET_1H / 1000,
+                  dutyUsed(DUTY_WINDOW_24H) / 1000, DUTY_BUDGET_24H / 1000);
+    return;
+  }
+  if (runMs > budget) {
+    Serial.printf("!! 듀티 예산으로 %lus -> %lus 로 단축\n", runMs / 1000, budget / 1000);
+    runMs = budget;
+  }
+
   pumpOn = true; pumpStartAt = millis();
   pumpRunMs = runMs;
+
+  // 먼저 "요청한 만큼 다 썼다"고 기록한다. 일찍 멈추면 pumpStop에서 실제값으로 줄인다.
+  // 이 순서라야 기록 전에 리셋이 나도 예산을 과소평가하지 않는다(안전한 방향으로 틀린다).
+  dutyCur = dutyHead;
+  dutyLog[dutyCur] = { pumpStartAt, runMs };
+  dutyHead = (dutyHead + 1) % DUTY_LOG_N;
+
   if (!PUMP_DRY_RUN) relayWrite(PIN_RELAY_PUMP, true);
   Serial.printf(">> 펌프 ON (%lus)%s\n", runMs / 1000, PUMP_DRY_RUN ? " (모의 - 신호 미출력)" : "");
 }
@@ -156,6 +229,11 @@ void pumpStop(const char* reason) {
   if (!pumpOn) return;
   pumpOn = false; pumpEndedAt = millis();
   relayWrite(PIN_RELAY_PUMP, false);   // 정지는 dry-run이어도 무조건 실행
+
+  if (dutyCur >= 0) {                  // 실제 가동시간으로 정정
+    dutyLog[dutyCur].ms = pumpEndedAt - pumpStartAt;
+    dutyCur = -1;
+  }
   Serial.printf(">> 펌프 OFF (%s)%s\n", reason, PUMP_DRY_RUN ? " (모의)" : "");
 }
 
@@ -300,7 +378,15 @@ void wifiSetup() {
 
 // ================= 네트워크: MQTT 명령 수신 =================
 // 서버가 nook/<id>/command 로 보내는 JSON을 파싱해 처리.
-//   {"action":"water","duration":5}  {"action":"light_on"}  {"action":"light_off"}
+//   {"action":"water","duration":5,"src":"manual"}  {"action":"light_on"}  {"action":"light_off"}
+//
+// ★ src 로 "사람"과 "서버 크론"을 가른다.
+//   이 둘은 같은 water 명령이지만 의미가 정반대다. 사람이 누른 건 센서 판단을 덮어쓰겠다는
+//   의사 표시고, 크론은 그냥 시계가 울린 것이다. 크론에 사람의 권한을 주면 흙이 젖어 있어도
+//   시간마다 물을 붓는다. 그래서 게이트는 schedule 에만 건다.
+//
+//   src 가 없으면 manual 로 본다. 서버가 롤백돼 필드가 사라졌을 때 "사람의 버튼이 죽는" 쪽보다
+//   "자동화가 덜 도는" 쪽으로 실패하는 게 낫기 때문이다. 그때 열리는 위험은 듀티 상한이 막는다.
 void onCommand(char* topic, byte* payload, unsigned int len) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload, len);
@@ -309,19 +395,39 @@ void onCommand(char* topic, byte* payload, unsigned int len) {
   const char* action = doc["action"] | "";
 
   if (strcmp(action, "water") == 0) {
+    const char* src = doc["src"] | "manual";
+    bool fromSchedule = (strcmp(src, "schedule") == 0);
+
     int dur = doc["duration"] | 5;   // duration 없으면 기본 5초
     // 방어: 0/음수/과대값 차단. 음수를 unsigned로 캐스팅하면 거대한 값이 되어
     //       상한(30초)까지 급수될 수 있다 → 1~30초로 clamp.
     dur = constrain(dur, 1, (int)(PUMP_HARD_MAX_MS / 1000));
     unsigned long ms = (unsigned long)dur * 1000UL;
-    Serial.printf("[MQTT] 원격 급수 명령 %ds\n", dur);
-    // 원격 급수는 곧 "사람이 물통을 채우고 직접 누른 것"이므로 무효 급수 잠금을 해제한다.
-    // 여전히 물이 없다면 다음 3회 무효 급수에서 다시 잠기므로 안전하다.
-    if (pumpLockout) {
-      pumpLockout = false; pumpFailStreak = 0; pctAtPumpStart = -1;
-      Serial.println("[MQTT] 자동급수 잠금 해제 (원격 급수 요청)");
+    Serial.printf("[MQTT] 원격 급수 명령 %ds (src=%s)\n", dur, src);
+
+    if (fromSchedule) {
+      // 시간표 급수 — 자동급수와 똑같은 게이트를 받는다. 통과 못 하면 조용히 건너뛴다.
+      if (pumpLockout)                       { Serial.println("   -> 건너뜀: 자동급수 잠금 상태"); return; }
+      if (millis() < BOOT_GRACE_MS)          { Serial.println("   -> 건너뜀: 부팅 유예 중"); return; }
+      if (!lastSoilOk)                       { Serial.println("   -> 건너뜀: 토양센서 이상"); return; }
+      if (pumpEndedAt != 0 && millis() - pumpEndedAt < PUMP_COOLDOWN) {
+        Serial.println("   -> 건너뜀: 쿨다운 중"); return;
+      }
+      if (lastPercent >= MOISTURE_ON)        { Serial.printf("   -> 건너뜀: 흙이 충분히 젖음 (%d%%)\n", lastPercent); return; }
+
+      // 무효 급수 판정에 참여시킨다 — 물통이 비면 시간표 급수도 3회 뒤 잠긴다.
+      // (잠금을 해제하지는 않는다. 크론은 물통을 채웠다는 증거가 아니다.)
+      pctAtPumpStart = lastPercent;
+    } else {
+      // 사람이 누른 급수 — 쿨다운·토양 판단을 덮어쓴다. 과습 방어는 웹의 확인 다이얼로그가 한다.
+      // 물통을 채우고 눌렀다는 뜻이므로 무효 급수 잠금을 해제한다.
+      // 여전히 물이 없다면 다음 3회 무효 급수에서 다시 잠기므로 안전하다.
+      if (pumpLockout) {
+        pumpLockout = false; pumpFailStreak = 0; pctAtPumpStart = -1;
+        Serial.println("   -> 자동급수 잠금 해제 (사람이 요청한 급수)");
+      }
     }
-    pumpStart(ms);                   // 원격은 쿨다운 무시(사용자 의도). pumpOn이면 무시됨.
+    pumpStart(ms);                   // pumpOn이면 무시됨. 듀티 예산은 pumpStart가 본다.
   } else if (strcmp(action, "light_on") == 0) {
     Serial.println("[MQTT] 원격 조명 ON");
     relayWrite(PIN_RELAY_LIGHT, true);
@@ -443,6 +549,11 @@ void setup() {
   Serial.printf("토양 기준점: RAW_DRY=%d (0%%) / RAW_WET=%d (100%%)\n", RAW_DRY, RAW_WET);
   Serial.printf("급수 안전장치: 부팅유예 %lu초 / 공기감지 raw>=%d / 무효급수 %d회면 자동급수 잠금\n",
                 BOOT_GRACE_MS / 1000, SOIL_RAW_AIR, PUMP_FAIL_LIMIT);
+  Serial.printf("듀티 상한: 1시간 %lu초 / 24시간 %lu초 (모든 급수 경로 합산, 재부팅 시 초기화)\n",
+                DUTY_BUDGET_1H / 1000, DUTY_BUDGET_24H / 1000);
+  if (SOIL_RAW_AIR <= RAW_DRY) {
+    Serial.println("!! SOIL_RAW_AIR <= RAW_DRY — 마른 흙을 공기로 오진합니다. 흙 캘리브레이션이 아직 안 끝났습니다.");
+  }
   if (PUMP_DRY_RUN) {
     Serial.println("!! PUMP_DRY_RUN=true — 펌프 신호가 나가지 않습니다. 배선 확정 후 false로 되돌리세요.");
   } else {
