@@ -3,6 +3,7 @@
 #include <WiFiManager.h>    // Library Manager: "WiFiManager" by tzapu (SoftAP 캡티브 포털)
 #include <PubSubClient.h>   // Library Manager: "PubSubClient" by Nick O'Leary
 #include <ArduinoJson.h>    // Library Manager: "ArduinoJson" by Benoit Blanchon (v7)
+#include <Preferences.h>    // ESP32 내장 — NVS(전원이 끊겨도 남는 저장소). 듀티 이력 보존용.
 #include "secrets.h"        // 기기/브로커 설정 — secrets.example.h 복사해서 생성 (WiFi는 SoftAP 포털이 관리)
 
 // ============================================================================
@@ -125,11 +126,25 @@ const int PUMP_FAIL_LIMIT   = 3;   // 연속 무효 급수 N회면 자동급수 
 //     물의 총량"만 보므로, 캘리브레이션이 틀려도 살아남는 마지막 방어선이다.
 //     소스(자동/원격/스케줄)를 구분하지 않고 전부 합산한다.
 //     초과 시 거부가 아니라 "남은 예산만큼 잘라서" 돌린다 — 물을 아예 못 주는 것보다 낫다.
+//
+//     회계 방식은 **누수 버킷(leaky bucket)**이다. 급수하면 그만큼 통에 물이 차고,
+//     시간이 지나면 일정 속도로 빠진다. 통이 가득 차면 더 못 준다.
+//
+//     예전에는 급수 이력을 링버퍼 32칸에 적어 두고 창 안의 합을 셌는데 두 가지가 샜다.
+//       * 24시간에 32번을 넘기면 오래된 칸이 덮여서 **덜 쓴 것으로 계산**됐다.
+//         짧은 명령을 반복하면 상한이 그만큼 헐거워진다.
+//       * RAM 이라 재부팅하면 전부 0 이 됐다. 펌프 기동 전류로 브라운아웃이 나는 상황이면
+//         "급수 → 리셋 → 예산 초기화 → 급수" 가 물리적으로 성립한다.
+//     버킷은 칸 수라는 개념이 없어 첫 번째 구멍이 사라지고, NVS 에 남겨 두 번째를 막는다.
 const unsigned long DUTY_WINDOW_1H   = 60UL * 60 * 1000;
 const unsigned long DUTY_BUDGET_1H   = 60UL * 1000;         // 1시간에 총 60초
 const unsigned long DUTY_WINDOW_24H  = 24UL * 60 * 60 * 1000;
 const unsigned long DUTY_BUDGET_24H  = 240UL * 1000;        // 24시간에 총 240초
-const int DUTY_LOG_N = 32;   // 24시간 창을 덮기에 충분(쿨다운 30분이면 최대 48회지만 실사용은 훨씬 적음)
+
+// NVS 저장 키. 값이 바뀌면 기존 기기의 저장분을 못 읽으니 바꾸지 않는다.
+const char* NVS_NAMESPACE   = "nook";
+const char* NVS_KEY_DUTY_1H = "duty1h";
+const char* NVS_KEY_DUTY_24H = "duty24h";
 
 // ---------- 네트워크 정책 ----------
 const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
@@ -150,11 +165,30 @@ int  pctAtPumpStart = -1;      // -1 = 비교할 직전 급수 없음
 int  pumpFailStreak = 0;       // 연속 무효 급수 횟수
 bool pumpLockout    = false;   // true면 자동급수 정지(원격 급수 명령이 해제)
 
-// 롤링 듀티 이력 — 링버퍼. 전원이 끊기면 초기화된다(RAM). 리셋 루프가 관측되면 NVS로 승격할 것.
-struct PumpRun { unsigned long at; unsigned long ms; };
-PumpRun dutyLog[DUTY_LOG_N];
-int dutyHead = 0;   // 다음에 쓸 칸
-int dutyCur  = -1;  // 지금 돌고 있는 급수가 기록된 칸 (정지 시 실제 시간으로 정정)
+// 롤링 듀티 회계 — 누수 버킷.
+//
+// level 은 "최근에 쓴 급수 시간(ms)"이고, window 동안 budget 만큼의 속도로 빠진다.
+// 즉 level 이 budget 에 닿으면 그 창의 예산을 다 쓴 것이다.
+struct LeakyBucket {
+  unsigned long level;     // 현재 차 있는 양 (ms)
+  unsigned long lastLeak;  // 마지막으로 누수를 계산한 시각 (millis)
+  unsigned long budget;    // 창 하나 분량의 예산 (ms)
+  unsigned long window;    // 이 시간이면 budget 만큼 빠진다 (ms)
+};
+
+// 배열 + 인덱스로 다루는 이유: .ino 는 함수 원형을 파일 맨 위에 자동 생성하는데, 그 자리는
+// 이 struct 정의보다 앞이다. 그래서 LeakyBucket* 를 인자로 받는 함수를 두면
+// "'LeakyBucket' does not name a type" 로 컴파일이 깨진다. int 인덱스면 그 문제가 없다.
+const int BUCKET_1H  = 0;
+const int BUCKET_24H = 1;
+const int BUCKET_N   = 2;
+
+LeakyBucket buckets[BUCKET_N] = {
+  { 0, 0, DUTY_BUDGET_1H,  DUTY_WINDOW_1H  },
+  { 0, 0, DUTY_BUDGET_24H, DUTY_WINDOW_24H },
+};
+
+unsigned long pumpChargedMs = 0;   // 이번 급수로 통에 미리 넣어 둔 양 (정지 시 실제값으로 정정)
 
 // 마지막 측정값 — 전송 시점에 사용 (측정 5초 / 전송 30초라 분리 보관)
 float lastT = NAN, lastH = NAN;
@@ -174,26 +208,92 @@ void updateLight() {
   // TODO: NTP 시간 기반 작물별 점등 스케줄
 }
 
-// ================= 펌프 =================
-// 최근 window 안에 나간 급수 시간의 총합. millis() 오버플로(약 49일)는 unsigned 뺄셈이
-// 알아서 처리하므로 창 길이가 49일 미만이면 그대로 안전하다.
-unsigned long dutyUsed(unsigned long window) {
-  unsigned long now = millis(), sum = 0;
-  for (int i = 0; i < DUTY_LOG_N; i++) {
-    if (dutyLog[i].ms == 0) continue;
-    if (now - dutyLog[i].at < window) sum += dutyLog[i].ms;
-  }
-  return sum;
+// ================= 듀티 회계 (누수 버킷) =================
+//
+// millis() 오버플로(약 49일)는 unsigned 뺄셈이 알아서 처리하므로, 누수 계산 간격이
+// 49일 미만이면 그대로 안전하다. 루프가 도는 한 그보다 훨씬 자주 계산된다.
+void bucketLeak(int i) {
+  unsigned long now = millis();
+  unsigned long elapsed = now - buckets[i].lastLeak;
+  if (elapsed == 0) return;
+
+  // elapsed * budget 은 32비트를 쉽게 넘는다(4.29e9 * 2.4e5). 64비트로 계산한다.
+  unsigned long leaked = (unsigned long)(((uint64_t)elapsed * buckets[i].budget) / buckets[i].window);
+  if (leaked == 0) return;   // 아직 1ms 도 못 뺐다 — lastLeak 을 그대로 둬야 나머지가 쌓인다
+
+  buckets[i].level = (leaked >= buckets[i].level) ? 0 : buckets[i].level - leaked;
+
+  // lastLeak 을 now 로 밀지 않고 "실제로 뺀 만큼"만 전진시킨다. now 로 밀면 매번 버려지는
+  // 나머지(1ms 미만)가 누적돼, 자주 호출될수록 통이 영영 안 비는 고전적인 버그가 된다.
+  // (leaked 가 내림이므로 되돌린 값도 항상 elapsed 이하다 — lastLeak 이 미래로 가지 않는다.)
+  buckets[i].lastLeak += (unsigned long)(((uint64_t)leaked * buckets[i].window) / buckets[i].budget);
 }
 
-// 두 창(1시간/24시간) 중 더 빡빡한 쪽의 남은 예산.
+/** 이 창에서 앞으로 더 쓸 수 있는 시간(ms). */
+unsigned long bucketRemaining(int i) {
+  bucketLeak(i);
+  return (buckets[i].level >= buckets[i].budget) ? 0 : buckets[i].budget - buckets[i].level;
+}
+
+/** 두 창(1시간/24시간) 중 더 빡빡한 쪽의 남은 예산. */
 unsigned long dutyRemaining() {
-  unsigned long u1 = dutyUsed(DUTY_WINDOW_1H);
-  unsigned long u24 = dutyUsed(DUTY_WINDOW_24H);
-  unsigned long r1  = (u1  >= DUTY_BUDGET_1H)  ? 0 : DUTY_BUDGET_1H  - u1;
-  unsigned long r24 = (u24 >= DUTY_BUDGET_24H) ? 0 : DUTY_BUDGET_24H - u24;
+  unsigned long r1  = bucketRemaining(BUCKET_1H);
+  unsigned long r24 = bucketRemaining(BUCKET_24H);
   return r1 < r24 ? r1 : r24;
 }
+
+/** 통에 사용량을 더한다(급수 시작). */
+void dutyCharge(unsigned long ms) {
+  for (int i = 0; i < BUCKET_N; i++) {
+    bucketLeak(i);
+    buckets[i].level += ms;
+  }
+}
+
+/** 예상보다 일찍 멈춘 만큼 되돌린다(급수 종료). */
+void dutyRefund(unsigned long ms) {
+  for (int i = 0; i < BUCKET_N; i++) {
+    buckets[i].level = (ms >= buckets[i].level) ? 0 : buckets[i].level - ms;
+  }
+}
+
+// ---------- NVS 영속화 ----------
+//
+// 저장하는 것은 **level 뿐**이고 시각은 저장하지 않는다. 재부팅하면 millis() 가 0 부터
+// 다시 시작해 예전 시각이 아무 의미가 없기 때문이다.
+//
+// 그래서 꺼져 있던 동안의 누수는 인정하지 않는다 — 부팅 시점부터 다시 빠지기 시작한다.
+// 손해 보는 방향이지만 의도한 것이다. 반대로 하면 "급수 → 브라운아웃 → 예산 초기화 →
+// 급수" 라는 되먹임이 성립하는데, 그 되먹임을 만드는 것이 바로 펌프 기동 전류다.
+// 통에 든 것은 어차피 "실제로 쓴 양"이라, 조금 썼으면 조금만 들고 시작한다.
+Preferences dutyStore;
+
+void dutyLoad() {
+  if (!dutyStore.begin(NVS_NAMESPACE, false)) {
+    Serial.println("!! NVS 열기 실패 — 듀티 이력을 복원하지 못했습니다(예산이 비어 있는 상태로 시작).");
+    return;
+  }
+  buckets[BUCKET_1H].level  = dutyStore.getULong(NVS_KEY_DUTY_1H, 0);
+  buckets[BUCKET_24H].level = dutyStore.getULong(NVS_KEY_DUTY_24H, 0);
+
+  // 저장값이 예산보다 크면 그대로 둔다(예산 축소 후 첫 부팅 등). 어차피 빠지면서 정상화된다.
+  unsigned long now = millis();
+  buckets[BUCKET_1H].lastLeak = now;
+  buckets[BUCKET_24H].lastLeak = now;
+
+  if (buckets[BUCKET_1H].level > 0 || buckets[BUCKET_24H].level > 0) {
+    Serial.printf("듀티 이력 복원: 1h %lus / 24h %lus 사용 중 (꺼져 있던 시간은 인정하지 않음)\n",
+                  buckets[BUCKET_1H].level / 1000, buckets[BUCKET_24H].level / 1000);
+  }
+}
+
+void dutySave() {
+  // 급수할 때만 부른다. 펌프가 도는 빈도(많아야 하루 수십 번)라 NVS 수명에 문제가 없다.
+  dutyStore.putULong(NVS_KEY_DUTY_1H, buckets[BUCKET_1H].level);
+  dutyStore.putULong(NVS_KEY_DUTY_24H, buckets[BUCKET_24H].level);
+}
+
+// ================= 펌프 =================
 
 // runMs: 이번 급수의 최대 지속시간. 자동급수는 PUMP_MAX_MS, 원격은 요청 duration(단 HARD 상한).
 // 어떤 경로로 들어오든 마지막에 듀티 예산으로 한 번 더 잘린다.
@@ -203,8 +303,8 @@ void pumpStart(unsigned long runMs) {
   unsigned long budget = dutyRemaining();
   if (budget == 0) {
     Serial.printf("!! 급수 거부 — 듀티 예산 소진 (1h %lu/%lus, 24h %lu/%lus)\n",
-                  dutyUsed(DUTY_WINDOW_1H) / 1000, DUTY_BUDGET_1H / 1000,
-                  dutyUsed(DUTY_WINDOW_24H) / 1000, DUTY_BUDGET_24H / 1000);
+                  buckets[BUCKET_1H].level / 1000, DUTY_BUDGET_1H / 1000,
+                  buckets[BUCKET_24H].level / 1000, DUTY_BUDGET_24H / 1000);
     return;
   }
   if (runMs > budget) {
@@ -215,11 +315,13 @@ void pumpStart(unsigned long runMs) {
   pumpOn = true; pumpStartAt = millis();
   pumpRunMs = runMs;
 
-  // 먼저 "요청한 만큼 다 썼다"고 기록한다. 일찍 멈추면 pumpStop에서 실제값으로 줄인다.
-  // 이 순서라야 기록 전에 리셋이 나도 예산을 과소평가하지 않는다(안전한 방향으로 틀린다).
-  dutyCur = dutyHead;
-  dutyLog[dutyCur] = { pumpStartAt, runMs };
-  dutyHead = (dutyHead + 1) % DUTY_LOG_N;
+  // 먼저 "요청한 만큼 다 썼다"고 통에 넣고 **바로 저장한다.** 일찍 멈추면 pumpStop에서
+  // 실제값으로 되돌린다. 이 순서라야 기록 전에 리셋이 나도 예산을 과소평가하지 않는다
+  // (안전한 방향으로 틀린다). 릴레이를 켜기 전에 저장하는 것도 같은 이유다 —
+  // 펌프 기동 전류로 브라운아웃이 나는 그 순간이 바로 기록이 필요한 순간이다.
+  pumpChargedMs = runMs;
+  dutyCharge(runMs);
+  dutySave();
 
   if (!PUMP_DRY_RUN) relayWrite(PIN_RELAY_PUMP, true);
   Serial.printf(">> 펌프 ON (%lus)%s\n", runMs / 1000, PUMP_DRY_RUN ? " (모의 - 신호 미출력)" : "");
@@ -230,9 +332,11 @@ void pumpStop(const char* reason) {
   pumpOn = false; pumpEndedAt = millis();
   relayWrite(PIN_RELAY_PUMP, false);   // 정지는 dry-run이어도 무조건 실행
 
-  if (dutyCur >= 0) {                  // 실제 가동시간으로 정정
-    dutyLog[dutyCur].ms = pumpEndedAt - pumpStartAt;
-    dutyCur = -1;
+  if (pumpChargedMs > 0) {             // 실제 가동시간으로 정정
+    unsigned long actual = pumpEndedAt - pumpStartAt;
+    if (pumpChargedMs > actual) dutyRefund(pumpChargedMs - actual);
+    pumpChargedMs = 0;
+    dutySave();
   }
   Serial.printf(">> 펌프 OFF (%s)%s\n", reason, PUMP_DRY_RUN ? " (모의)" : "");
 }
@@ -529,6 +633,10 @@ void setup() {
 
   analogSetPinAttenuation(PIN_SOIL_AO, ADC_11db);   // 0~3.3V
   analogReadResolution(12);                         // 0~4095
+
+  // 듀티 이력을 NVS 에서 되살린다. 급수보다 먼저여야 한다 —
+  // 부팅 유예(60초)가 있어 여유는 있지만, 순서 자체를 코드로 못 박아 둔다.
+  dutyLoad();
 
   dht.begin();
 
