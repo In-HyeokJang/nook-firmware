@@ -154,10 +154,18 @@ const char* NVS_KEY_DUTY_24H = "duty24h";
 //     펌프 릴레이를 OFF 로 확정하므로, 리셋 자체가 곧 급수 중단이다.
 //
 //     타임아웃은 loop() 한 바퀴의 최악 시간보다 넉넉해야 한다. 가장 오래 걸리는 구간은
-//     readSoilRaw()(전원 안정화 300ms + 20ms x 11회 ≈ 520ms)와 DHT 읽기(~250ms)이고,
-//     여기에 mqtt.connect() 대기(수 초)가 겹칠 수 있다. 8초면 정상 동작을 건드리지 않으면서
-//     "확실히 멈춘" 상태만 잡는다.
+//       readSoilRaw()  전원 안정화 300ms + 20ms x 11회  ≈ 520ms
+//       DHT 읽기                                        ≈ 250ms
+//       mqttEnsure()   TCP 연결 + CONNACK 대기          ≤ 2 x MQTT_CONNECT_TIMEOUT_SEC
+//     합쳐서 약 5초. 8초면 정상 동작을 건드리지 않으면서 "확실히 멈춘" 상태만 잡는다.
+//
+//     ⚠ MQTT 타임아웃을 늘리려면 이 값도 같이 늘려야 한다. 라이브러리 기본값(소켓 15초 /
+//       TCP 30초)을 그대로 쓰면 브로커에 못 붙는 것만으로 워치독에 물려 무한 리부트가 된다.
 const unsigned long WDT_TIMEOUT_MS = 8UL * 1000;
+
+// MQTT 접속 시도 하나가 쓸 수 있는 최대 시간(초). 위 워치독 예산에서 역산한 값이다.
+// 못 붙으면 MQTT_RETRY_MS 뒤에 다시 시도하므로 짧아서 손해 볼 것이 없다.
+const int MQTT_CONNECT_TIMEOUT_SEC = 2;
 
 // ---------- 네트워크 정책 ----------
 const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
@@ -659,6 +667,15 @@ void setup() {
   mqtt.setCallback(onCommand);
   mqtt.setKeepAlive(20);
 
+  // ★ 접속 시도가 워치독보다 오래 걸리면 안 된다.
+  //   PubSubClient 의 소켓 타임아웃 기본값은 15초, ESP32 WiFiClient 의 TCP 연결 타임아웃
+  //   기본값은 30초다. 둘 다 워치독(8초)보다 길어서, 브로커에 못 붙는 상황이면
+  //   mqttEnsure() 안에서 워치독에 물려 **무한 리부트**가 된다.
+  //   못 붙는 건 다음 주기에 다시 시도하면 그만이므로, 짧게 끊고 loop 을 돌려주는 게 맞다.
+  //   (두 setTimeout 모두 인자 단위가 '초'다.)
+  net.setTimeout(MQTT_CONNECT_TIMEOUT_SEC);         // TCP 연결
+  mqtt.setSocketTimeout(MQTT_CONNECT_TIMEOUT_SEC);  // CONNACK 대기
+
   Serial.println("== Nook 노드 시작 ==");
   Serial.printf("기기 토픽: nook/%s/*\n", DEVICE_ID);
   Serial.printf("설정용 AP 이름: %s   <- 포장 라벨에 인쇄할 값\n", apSsid);
@@ -713,12 +730,14 @@ void loop() {
   // 정작 잡아야 할 상태(한 지점에 갇힌 채 그 앞만 반복)를 못 잡는다.
   esp_task_wdt_reset();
 
-  // --- 재캘리브레이션용 ---
-  if (CALIBRATION_MODE) {
-    calibrationTick();
-    return;
-  }
-
+  // --- 설정 경로는 캘리브레이션과 무관하게 항상 돌아야 한다 ---
+  //
+  // ★ 이 두 줄은 아래 CALIBRATION_MODE 분기보다 **위에** 있어야 한다.
+  //   비블로킹 포털은 wm.process() 가 웹서버·DNS 요청을 처리해 줘야 동작한다.
+  //   예전에는 이게 분기 아래에 있어서, 캘리브레이션 모드로 플래시하면
+  //   AP(Nook-Setup-XXXX)는 목록에 뜨는데 접속해도 설정 페이지가 안 열렸다.
+  //   기기를 처음 굽는 사람은 캘리브레이션과 WiFi 설정을 같이 해야 하는데,
+  //   한쪽을 켜면 다른 쪽이 죽는 상태였다.
   wm.process();   // 비블로킹 SoftAP 포털 처리 (열려있을 때만 동작)
 
   // WiFi 재설정: 시리얼에 'r' 입력 시 저장된 자격증명 초기화 후 재부팅(테스트/재배포용)
@@ -726,6 +745,15 @@ void loop() {
     Serial.println("[WiFi] 설정 초기화 후 재부팅");
     wm.resetSettings();
     ESP.restart();
+  }
+
+  // --- 재캘리브레이션용 ---
+  // 여기서부터 아래(급수·센서 전송)는 캘리브레이션 중에는 돌지 않는다.
+  // calibrationTick() 안의 delay(1000) 때문에 포털 응답이 1~1.5초쯤 느려지지만,
+  // 설정 화면이 아예 안 열리는 것보다는 낫다.
+  if (CALIBRATION_MODE) {
+    calibrationTick();
+    return;
   }
 
   // --- 네트워크 유지 (non-blocking) ---
