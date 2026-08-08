@@ -4,6 +4,7 @@
 #include <PubSubClient.h>   // Library Manager: "PubSubClient" by Nick O'Leary
 #include <ArduinoJson.h>    // Library Manager: "ArduinoJson" by Benoit Blanchon (v7)
 #include <Preferences.h>    // ESP32 내장 — NVS(전원이 끊겨도 남는 저장소). 듀티 이력 보존용.
+#include <esp_task_wdt.h>   // ESP32 내장 — 태스크 워치독. loop()이 멈추면 재부팅시킨다.
 #include "secrets.h"        // 기기/브로커 설정 — secrets.example.h 복사해서 생성 (WiFi는 SoftAP 포털이 관리)
 
 // ============================================================================
@@ -145,6 +146,18 @@ const unsigned long DUTY_BUDGET_24H  = 240UL * 1000;        // 24시간에 총 2
 const char* NVS_NAMESPACE   = "nook";
 const char* NVS_KEY_DUTY_1H = "duty1h";
 const char* NVS_KEY_DUTY_24H = "duty24h";
+
+// (5) 태스크 워치독 — loop()이 멈추면 펌프도 멈추지 못한다.
+//     펌프를 끄는 것은 loop() 안의 "최대시간 도달" 검사뿐이라, loop()이 어디선가 걸리면
+//     릴레이는 켜진 채로 남는다. 위 (1)~(4)는 전부 loop()이 돌고 있다는 전제 위에 있다.
+//     워치독은 그 전제 자체가 깨졌을 때 마지막으로 개입한다 — 재부팅하면 setup() 맨 앞에서
+//     펌프 릴레이를 OFF 로 확정하므로, 리셋 자체가 곧 급수 중단이다.
+//
+//     타임아웃은 loop() 한 바퀴의 최악 시간보다 넉넉해야 한다. 가장 오래 걸리는 구간은
+//     readSoilRaw()(전원 안정화 300ms + 20ms x 11회 ≈ 520ms)와 DHT 읽기(~250ms)이고,
+//     여기에 mqtt.connect() 대기(수 초)가 겹칠 수 있다. 8초면 정상 동작을 건드리지 않으면서
+//     "확실히 멈춘" 상태만 잡는다.
+const unsigned long WDT_TIMEOUT_MS = 8UL * 1000;
 
 // ---------- 네트워크 정책 ----------
 const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
@@ -657,8 +670,9 @@ void setup() {
   Serial.printf("토양 기준점: RAW_DRY=%d (0%%) / RAW_WET=%d (100%%)\n", RAW_DRY, RAW_WET);
   Serial.printf("급수 안전장치: 부팅유예 %lu초 / 공기감지 raw>=%d / 무효급수 %d회면 자동급수 잠금\n",
                 BOOT_GRACE_MS / 1000, SOIL_RAW_AIR, PUMP_FAIL_LIMIT);
-  Serial.printf("듀티 상한: 1시간 %lu초 / 24시간 %lu초 (모든 급수 경로 합산, 재부팅 시 초기화)\n",
+  Serial.printf("듀티 상한: 1시간 %lu초 / 24시간 %lu초 (모든 급수 경로 합산, 재부팅해도 유지)\n",
                 DUTY_BUDGET_1H / 1000, DUTY_BUDGET_24H / 1000);
+  Serial.printf("워치독: %lu초 내에 loop()이 돌지 않으면 재부팅\n", WDT_TIMEOUT_MS / 1000);
   if (SOIL_RAW_AIR <= RAW_DRY) {
     Serial.println("!! SOIL_RAW_AIR <= RAW_DRY — 마른 흙을 공기로 오진합니다. 흙 캘리브레이션이 아직 안 끝났습니다.");
   }
@@ -671,10 +685,34 @@ void setup() {
     Serial.println("!! CALIBRATION_MODE=true — 토양 raw/% 만 출력하고 급수·전송 로직은 정지합니다.");
     Serial.println("   마른 흙 -> RAW_DRY, 물 준 흙 -> RAW_WET 로 채운 뒤 false 로 되돌리세요.");
   }
+  // 워치독은 **setup 이 다 끝난 뒤에** 무장한다. wifiSetup() 의 STA 접속 시도는 라우터가
+  // 없거나 느리면 타임아웃까지 수 초를 쓰는데, 그 전에 켜 두면 부팅이 워치독에 걸려
+  // 리셋 루프가 된다 — 고치려는 문제보다 나쁜 상태다.
+  // setup 구간을 안 지켜도 되는 이유: 펌프를 켜는 코드는 loop() 안에만 있고,
+  // 부팅 맨 앞에서 릴레이를 이미 OFF 로 확정했다.
+  //
+  // (Arduino core 3.x 는 구조체, 2.x 는 (초, panic) 인자를 받는다. 두 쪽 다 되게 둔다.)
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t wdtConfig = {
+    .timeout_ms = (uint32_t)WDT_TIMEOUT_MS,
+    .idle_core_mask = 0,
+    .trigger_panic = true,   // 물리면 패닉 → 리셋. 리셋되면 setup 맨 앞에서 펌프가 OFF 로 확정된다.
+  };
+  esp_task_wdt_reconfigure(&wdtConfig);
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_MS / 1000, true);
+#endif
+  esp_task_wdt_add(NULL);   // 이 태스크(loopTask)를 감시 대상에 넣는다
+
   printPinMap();
 }
 
 void loop() {
+  // 워치독에게 "아직 살아 있다"고 알린다. 한 바퀴에 한 번, 맨 앞에서 한 번만 한다 —
+  // 중간중간 뿌리면 "loop 이 끝까지 돌았는가"가 아니라 "어딘가는 지나갔는가"를 재게 되어
+  // 정작 잡아야 할 상태(한 지점에 갇힌 채 그 앞만 반복)를 못 잡는다.
+  esp_task_wdt_reset();
+
   // --- 재캘리브레이션용 ---
   if (CALIBRATION_MODE) {
     calibrationTick();
@@ -692,7 +730,14 @@ void loop() {
 
   // --- 네트워크 유지 (non-blocking) ---
   if (WiFi.status() == WL_CONNECTED) {
-    mqttEnsure();
+    // ★ 펌프가 도는 동안에는 재접속을 시도하지 않는다.
+    //   mqttEnsure()는 "non-blocking"이라고 적혀 있지만 그건 재시도 간격 이야기고,
+    //   mqtt.connect() 자체는 TCP 핸드셰이크 + CONNACK 대기라 브로커가 죽어 있거나
+    //   WiFi가 흔들리면 수 초를 그 안에서 보낸다. 그 사이 loop()이 돌지 못하고,
+    //   loop()이 못 돌면 아래 "펌프 타임아웃" 검사도 못 한다 —
+    //   즉 펌프가 예정 시간을 넘겨 계속 도는 유일한 경로가 여기다.
+    //   기다렸다 붙어도 잃는 것은 몇 초의 연결 지연뿐이지만, 반대는 물이 넘친다.
+    if (!pumpOn) mqttEnsure();
     mqtt.loop();                                  // 수신 콜백(onCommand) 처리
     if (mqtt.connected() && millis() - lastSend >= SEND_INTERVAL) {
       lastSend = millis();
