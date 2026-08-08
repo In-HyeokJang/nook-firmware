@@ -3,6 +3,8 @@
 #include <WiFiManager.h>    // Library Manager: "WiFiManager" by tzapu (SoftAP 캡티브 포털)
 #include <PubSubClient.h>   // Library Manager: "PubSubClient" by Nick O'Leary
 #include <ArduinoJson.h>    // Library Manager: "ArduinoJson" by Benoit Blanchon (v7)
+#include <Preferences.h>    // ESP32 내장 — NVS(전원이 끊겨도 남는 저장소). 듀티 이력 보존용.
+#include <esp_task_wdt.h>   // ESP32 내장 — 태스크 워치독. loop()이 멈추면 재부팅시킨다.
 #include "secrets.h"        // 기기/브로커 설정 — secrets.example.h 복사해서 생성 (WiFi는 SoftAP 포털이 관리)
 
 // ============================================================================
@@ -63,10 +65,18 @@ static_assert(notFlashPin(PIN_RELAY_LIGHT) && notFlashPin(PIN_RELAY_PUMP)
 DHT dht(PIN_DHT, DHTTYPE);
 
 // ---------- 운영 스위치 ----------
-const bool CALIBRATION_MODE = false;  // true면 soil raw 값만 1초마다 출력하고 나머지 로직 정지
+// ★★ 지금은 "캘리브레이션 대기" 상태다. 아래 4단계를 끝내야 펌프가 다시 무장된다. ★★
+//
+//   1) 이 상태 그대로 플래시하고 시리얼(115200)을 연다
+//   2) 바싹 마른 흙 raw / 충분히 물 준 흙 raw 를 관측 → RAW_DRY / RAW_WET 에 기입
+//   3) SOIL_RAW_AIR 를 새 RAW_DRY 보다 크게 조정 (아래 static_assert 가 강제한다)
+//   4) CALIBRATION_MODE=false, PUMP_DRY_RUN=false 로 내리고 다시 플래시
+//
+//   왜 되돌렸나: RAW_DRY=4095/RAW_WET=1450 은 공기·물속 기준이라 흙에서의 눈금이 미지수다.
+//   raw 3302~3999 구간에서는 자동급수가 정상 발화하므로 "눈금을 모르는 채 무장된 펌프"
+//   상태였다. 눈금을 모르는 동안에는 펌프를 내려두는 쪽이 항상 옳다.
+const bool CALIBRATION_MODE = true;   // true면 soil raw 값만 1초마다 출력하고 나머지 로직 정지
 const bool LIGHT_ALWAYS_ON  = true;   // CH1 상시 ON (나중에 스케줄 붙이면 false)
-// ★ 배선 재배치(DHT 4→25 / 토양PWR 25→32 / 펌프 26→27) 중이라 true로 올려둠.
-//   배선 확정 + 부팅 핀맵 확인 + 흙 캘리브레이션까지 끝낸 뒤 false로 되돌릴 것.
 const bool PUMP_DRY_RUN     = true;   // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
 
 // ---------- 캘리브레이션 ----------
@@ -85,6 +95,70 @@ const unsigned long PUMP_HARD_MAX_MS = 30UL * 1000;        // 원격 명령도 �
 const unsigned long PUMP_COOLDOWN    = 30UL * 60 * 1000;   // 급수 후 30분 대기
 const unsigned long READ_INTERVAL    = 5000;               // 측정 주기 5초
 
+// ---------- 급수 안전장치 ----------
+// ★ 실제 펌프를 돌리는 순간부터 "센서가 틀렸을 때 무슨 일이 나는가"가 실제 사고가 된다.
+//   아래 셋은 전부 그 대비다. 하나라도 빼면 물이 넘치거나 펌프가 탄다.
+
+// (1) 프로브가 흙에 안 꽂혔거나 선이 빠지면 raw 가 풀스케일에 붙는다. 이때 %는 0으로
+//     읽혀 급수 조건(30% 미만)이 영구히 성립하고, 물을 줘도 %가 안 올라 무한 반복된다.
+//     RAW_DRY 와 별개인 "절대 raw" 기준이어야 한다(캘리브레이션 값이 바뀌어도 유효하도록).
+//     ※ 캘리브레이션에서 마른 흙 raw 가 이 값보다 높게 나오면 이 상수를 그만큼 올릴 것.
+const int SOIL_RAW_AIR = 4000;
+
+// SOIL_RAW_AIR 는 "가장 마른 흙"과 "공기" 사이에 있어야 한다. RAW_DRY 보다 작으면 마른 흙을
+// 공기로 오진해 자동급수가 영영 안 나간다 — 조용히 죽는 고장이라 컴파일 타임에 막는다.
+// 지금은 RAW_DRY(4095) > SOIL_RAW_AIR(4000) 이라 이 조건이 깨져 있다. CALIBRATION_MODE 인
+// 동안만 통과시키는 이유는, 이 조건을 고칠 실측값을 얻으려면 먼저 그 모드로 플래시해야 하기
+// 때문이다(캘리브레이션 모드에서는 급수 로직 자체가 돌지 않으므로 오진해도 무해).
+static_assert(CALIBRATION_MODE || SOIL_RAW_AIR > RAW_DRY,
+              "SOIL_RAW_AIR must exceed RAW_DRY: recalibrate in soil and raise it before arming the pump");
+
+// (2) 부팅 직후엔 토양센서가 아직 안정되지 않았다. 그 값으로 급수를 시작하지 않는다.
+const unsigned long BOOT_GRACE_MS = 60UL * 1000;
+
+// (3) 물통이 비었거나 호스가 빠지면 급수를 해도 토양%가 오르지 않는다. 그대로 두면
+//     쿨다운마다 펌프가 공회전해 모터가 탄다. 쿨다운이 끝나 "다시 급수할까"를 판단하는
+//     시점이 곧 "직전 급수가 먹혔나"를 볼 시점이므로, 그 자리에서 상승폭을 확인한다.
+const int PUMP_RISE_MIN_PCT = 3;   // 직전 급수 대비 최소 이만큼은 올라야 "효과 있음"
+const int PUMP_FAIL_LIMIT   = 3;   // 연속 무효 급수 N회면 자동급수 잠금(원격 급수로 해제)
+
+// (4) 롤링 듀티 상한 — 위 세 장치는 전부 토양센서 판독이 맞다는 전제 위에 서 있다.
+//     눈금이 또 틀리면 셋 다 같이 무너진다. 이 상한만은 센서와 무관하게 "단위 시간당 나간
+//     물의 총량"만 보므로, 캘리브레이션이 틀려도 살아남는 마지막 방어선이다.
+//     소스(자동/원격/스케줄)를 구분하지 않고 전부 합산한다.
+//     초과 시 거부가 아니라 "남은 예산만큼 잘라서" 돌린다 — 물을 아예 못 주는 것보다 낫다.
+//
+//     회계 방식은 **누수 버킷(leaky bucket)**이다. 급수하면 그만큼 통에 물이 차고,
+//     시간이 지나면 일정 속도로 빠진다. 통이 가득 차면 더 못 준다.
+//
+//     예전에는 급수 이력을 링버퍼 32칸에 적어 두고 창 안의 합을 셌는데 두 가지가 샜다.
+//       * 24시간에 32번을 넘기면 오래된 칸이 덮여서 **덜 쓴 것으로 계산**됐다.
+//         짧은 명령을 반복하면 상한이 그만큼 헐거워진다.
+//       * RAM 이라 재부팅하면 전부 0 이 됐다. 펌프 기동 전류로 브라운아웃이 나는 상황이면
+//         "급수 → 리셋 → 예산 초기화 → 급수" 가 물리적으로 성립한다.
+//     버킷은 칸 수라는 개념이 없어 첫 번째 구멍이 사라지고, NVS 에 남겨 두 번째를 막는다.
+const unsigned long DUTY_WINDOW_1H   = 60UL * 60 * 1000;
+const unsigned long DUTY_BUDGET_1H   = 60UL * 1000;         // 1시간에 총 60초
+const unsigned long DUTY_WINDOW_24H  = 24UL * 60 * 60 * 1000;
+const unsigned long DUTY_BUDGET_24H  = 240UL * 1000;        // 24시간에 총 240초
+
+// NVS 저장 키. 값이 바뀌면 기존 기기의 저장분을 못 읽으니 바꾸지 않는다.
+const char* NVS_NAMESPACE   = "nook";
+const char* NVS_KEY_DUTY_1H = "duty1h";
+const char* NVS_KEY_DUTY_24H = "duty24h";
+
+// (5) 태스크 워치독 — loop()이 멈추면 펌프도 멈추지 못한다.
+//     펌프를 끄는 것은 loop() 안의 "최대시간 도달" 검사뿐이라, loop()이 어디선가 걸리면
+//     릴레이는 켜진 채로 남는다. 위 (1)~(4)는 전부 loop()이 돌고 있다는 전제 위에 있다.
+//     워치독은 그 전제 자체가 깨졌을 때 마지막으로 개입한다 — 재부팅하면 setup() 맨 앞에서
+//     펌프 릴레이를 OFF 로 확정하므로, 리셋 자체가 곧 급수 중단이다.
+//
+//     타임아웃은 loop() 한 바퀴의 최악 시간보다 넉넉해야 한다. 가장 오래 걸리는 구간은
+//     readSoilRaw()(전원 안정화 300ms + 20ms x 11회 ≈ 520ms)와 DHT 읽기(~250ms)이고,
+//     여기에 mqtt.connect() 대기(수 초)가 겹칠 수 있다. 8초면 정상 동작을 건드리지 않으면서
+//     "확실히 멈춘" 상태만 잡는다.
+const unsigned long WDT_TIMEOUT_MS = 8UL * 1000;
+
 // ---------- 네트워크 정책 ----------
 const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
 const unsigned long MQTT_RETRY_MS   = 3000;          // MQTT 재접속 시도 간격
@@ -98,6 +172,36 @@ const char* TOPIC_COMMAND = "nook/" DEVICE_ID "/command";
 unsigned long lastRead = 0, pumpStartAt = 0, pumpEndedAt = 0, lastSend = 0, lastMqttTry = 0;
 bool pumpOn = false;
 unsigned long pumpRunMs = PUMP_MAX_MS;   // 이번 급수의 최대 지속시간(원격 명령이 덮어씀)
+
+// 무효 급수 감시 — 직전 자동급수 시작 시점의 토양%를 들고 있다가 쿨다운 후 비교한다.
+int  pctAtPumpStart = -1;      // -1 = 비교할 직전 급수 없음
+int  pumpFailStreak = 0;       // 연속 무효 급수 횟수
+bool pumpLockout    = false;   // true면 자동급수 정지(원격 급수 명령이 해제)
+
+// 롤링 듀티 회계 — 누수 버킷.
+//
+// level 은 "최근에 쓴 급수 시간(ms)"이고, window 동안 budget 만큼의 속도로 빠진다.
+// 즉 level 이 budget 에 닿으면 그 창의 예산을 다 쓴 것이다.
+struct LeakyBucket {
+  unsigned long level;     // 현재 차 있는 양 (ms)
+  unsigned long lastLeak;  // 마지막으로 누수를 계산한 시각 (millis)
+  unsigned long budget;    // 창 하나 분량의 예산 (ms)
+  unsigned long window;    // 이 시간이면 budget 만큼 빠진다 (ms)
+};
+
+// 배열 + 인덱스로 다루는 이유: .ino 는 함수 원형을 파일 맨 위에 자동 생성하는데, 그 자리는
+// 이 struct 정의보다 앞이다. 그래서 LeakyBucket* 를 인자로 받는 함수를 두면
+// "'LeakyBucket' does not name a type" 로 컴파일이 깨진다. int 인덱스면 그 문제가 없다.
+const int BUCKET_1H  = 0;
+const int BUCKET_24H = 1;
+const int BUCKET_N   = 2;
+
+LeakyBucket buckets[BUCKET_N] = {
+  { 0, 0, DUTY_BUDGET_1H,  DUTY_WINDOW_1H  },
+  { 0, 0, DUTY_BUDGET_24H, DUTY_WINDOW_24H },
+};
+
+unsigned long pumpChargedMs = 0;   // 이번 급수로 통에 미리 넣어 둔 양 (정지 시 실제값으로 정정)
 
 // 마지막 측정값 — 전송 시점에 사용 (측정 5초 / 전송 30초라 분리 보관)
 float lastT = NAN, lastH = NAN;
@@ -117,12 +221,121 @@ void updateLight() {
   // TODO: NTP 시간 기반 작물별 점등 스케줄
 }
 
+// ================= 듀티 회계 (누수 버킷) =================
+//
+// millis() 오버플로(약 49일)는 unsigned 뺄셈이 알아서 처리하므로, 누수 계산 간격이
+// 49일 미만이면 그대로 안전하다. 루프가 도는 한 그보다 훨씬 자주 계산된다.
+void bucketLeak(int i) {
+  unsigned long now = millis();
+  unsigned long elapsed = now - buckets[i].lastLeak;
+  if (elapsed == 0) return;
+
+  // elapsed * budget 은 32비트를 쉽게 넘는다(4.29e9 * 2.4e5). 64비트로 계산한다.
+  unsigned long leaked = (unsigned long)(((uint64_t)elapsed * buckets[i].budget) / buckets[i].window);
+  if (leaked == 0) return;   // 아직 1ms 도 못 뺐다 — lastLeak 을 그대로 둬야 나머지가 쌓인다
+
+  buckets[i].level = (leaked >= buckets[i].level) ? 0 : buckets[i].level - leaked;
+
+  // lastLeak 을 now 로 밀지 않고 "실제로 뺀 만큼"만 전진시킨다. now 로 밀면 매번 버려지는
+  // 나머지(1ms 미만)가 누적돼, 자주 호출될수록 통이 영영 안 비는 고전적인 버그가 된다.
+  // (leaked 가 내림이므로 되돌린 값도 항상 elapsed 이하다 — lastLeak 이 미래로 가지 않는다.)
+  buckets[i].lastLeak += (unsigned long)(((uint64_t)leaked * buckets[i].window) / buckets[i].budget);
+}
+
+/** 이 창에서 앞으로 더 쓸 수 있는 시간(ms). */
+unsigned long bucketRemaining(int i) {
+  bucketLeak(i);
+  return (buckets[i].level >= buckets[i].budget) ? 0 : buckets[i].budget - buckets[i].level;
+}
+
+/** 두 창(1시간/24시간) 중 더 빡빡한 쪽의 남은 예산. */
+unsigned long dutyRemaining() {
+  unsigned long r1  = bucketRemaining(BUCKET_1H);
+  unsigned long r24 = bucketRemaining(BUCKET_24H);
+  return r1 < r24 ? r1 : r24;
+}
+
+/** 통에 사용량을 더한다(급수 시작). */
+void dutyCharge(unsigned long ms) {
+  for (int i = 0; i < BUCKET_N; i++) {
+    bucketLeak(i);
+    buckets[i].level += ms;
+  }
+}
+
+/** 예상보다 일찍 멈춘 만큼 되돌린다(급수 종료). */
+void dutyRefund(unsigned long ms) {
+  for (int i = 0; i < BUCKET_N; i++) {
+    buckets[i].level = (ms >= buckets[i].level) ? 0 : buckets[i].level - ms;
+  }
+}
+
+// ---------- NVS 영속화 ----------
+//
+// 저장하는 것은 **level 뿐**이고 시각은 저장하지 않는다. 재부팅하면 millis() 가 0 부터
+// 다시 시작해 예전 시각이 아무 의미가 없기 때문이다.
+//
+// 그래서 꺼져 있던 동안의 누수는 인정하지 않는다 — 부팅 시점부터 다시 빠지기 시작한다.
+// 손해 보는 방향이지만 의도한 것이다. 반대로 하면 "급수 → 브라운아웃 → 예산 초기화 →
+// 급수" 라는 되먹임이 성립하는데, 그 되먹임을 만드는 것이 바로 펌프 기동 전류다.
+// 통에 든 것은 어차피 "실제로 쓴 양"이라, 조금 썼으면 조금만 들고 시작한다.
+Preferences dutyStore;
+
+void dutyLoad() {
+  if (!dutyStore.begin(NVS_NAMESPACE, false)) {
+    Serial.println("!! NVS 열기 실패 — 듀티 이력을 복원하지 못했습니다(예산이 비어 있는 상태로 시작).");
+    return;
+  }
+  buckets[BUCKET_1H].level  = dutyStore.getULong(NVS_KEY_DUTY_1H, 0);
+  buckets[BUCKET_24H].level = dutyStore.getULong(NVS_KEY_DUTY_24H, 0);
+
+  // 저장값이 예산보다 크면 그대로 둔다(예산 축소 후 첫 부팅 등). 어차피 빠지면서 정상화된다.
+  unsigned long now = millis();
+  buckets[BUCKET_1H].lastLeak = now;
+  buckets[BUCKET_24H].lastLeak = now;
+
+  if (buckets[BUCKET_1H].level > 0 || buckets[BUCKET_24H].level > 0) {
+    Serial.printf("듀티 이력 복원: 1h %lus / 24h %lus 사용 중 (꺼져 있던 시간은 인정하지 않음)\n",
+                  buckets[BUCKET_1H].level / 1000, buckets[BUCKET_24H].level / 1000);
+  }
+}
+
+void dutySave() {
+  // 급수할 때만 부른다. 펌프가 도는 빈도(많아야 하루 수십 번)라 NVS 수명에 문제가 없다.
+  dutyStore.putULong(NVS_KEY_DUTY_1H, buckets[BUCKET_1H].level);
+  dutyStore.putULong(NVS_KEY_DUTY_24H, buckets[BUCKET_24H].level);
+}
+
 // ================= 펌프 =================
+
 // runMs: 이번 급수의 최대 지속시간. 자동급수는 PUMP_MAX_MS, 원격은 요청 duration(단 HARD 상한).
+// 어떤 경로로 들어오든 마지막에 듀티 예산으로 한 번 더 잘린다.
 void pumpStart(unsigned long runMs) {
   if (pumpOn) return;
+
+  unsigned long budget = dutyRemaining();
+  if (budget == 0) {
+    Serial.printf("!! 급수 거부 — 듀티 예산 소진 (1h %lu/%lus, 24h %lu/%lus)\n",
+                  buckets[BUCKET_1H].level / 1000, DUTY_BUDGET_1H / 1000,
+                  buckets[BUCKET_24H].level / 1000, DUTY_BUDGET_24H / 1000);
+    return;
+  }
+  if (runMs > budget) {
+    Serial.printf("!! 듀티 예산으로 %lus -> %lus 로 단축\n", runMs / 1000, budget / 1000);
+    runMs = budget;
+  }
+
   pumpOn = true; pumpStartAt = millis();
   pumpRunMs = runMs;
+
+  // 먼저 "요청한 만큼 다 썼다"고 통에 넣고 **바로 저장한다.** 일찍 멈추면 pumpStop에서
+  // 실제값으로 되돌린다. 이 순서라야 기록 전에 리셋이 나도 예산을 과소평가하지 않는다
+  // (안전한 방향으로 틀린다). 릴레이를 켜기 전에 저장하는 것도 같은 이유다 —
+  // 펌프 기동 전류로 브라운아웃이 나는 그 순간이 바로 기록이 필요한 순간이다.
+  pumpChargedMs = runMs;
+  dutyCharge(runMs);
+  dutySave();
+
   if (!PUMP_DRY_RUN) relayWrite(PIN_RELAY_PUMP, true);
   Serial.printf(">> 펌프 ON (%lus)%s\n", runMs / 1000, PUMP_DRY_RUN ? " (모의 - 신호 미출력)" : "");
 }
@@ -131,6 +344,13 @@ void pumpStop(const char* reason) {
   if (!pumpOn) return;
   pumpOn = false; pumpEndedAt = millis();
   relayWrite(PIN_RELAY_PUMP, false);   // 정지는 dry-run이어도 무조건 실행
+
+  if (pumpChargedMs > 0) {             // 실제 가동시간으로 정정
+    unsigned long actual = pumpEndedAt - pumpStartAt;
+    if (pumpChargedMs > actual) dutyRefund(pumpChargedMs - actual);
+    pumpChargedMs = 0;
+    dutySave();
+  }
   Serial.printf(">> 펌프 OFF (%s)%s\n", reason, PUMP_DRY_RUN ? " (모의)" : "");
 }
 
@@ -154,7 +374,9 @@ int rawToPercent(int raw) {
   return (int)constrain(map(raw, RAW_DRY, RAW_WET, 0, 100), 0, 100);
 }
 
-bool isSoilSane(int raw) { return raw > 20; }   // 합선/단선만 필터
+// 아래(합선)와 위(공기/미장착·단선)를 모두 막는다. 위쪽 상한이 없으면 프로브가 빠졌을 때
+// 0%로 읽혀 자동급수가 영구히 성립한다 — 실제 펌프를 돌리는 이상 이쪽이 더 위험하다.
+bool isSoilSane(int raw) { return raw > 20 && raw < SOIL_RAW_AIR; }
 
 // ================= 캘리브레이션 보조 =================
 // CALIBRATION_MODE=true일 때 1초마다 호출된다. 펌프 신호는 절대 나가지 않는다(측정 중 급수 방지).
@@ -176,8 +398,10 @@ void calibrationTick() {
   if (raw > calMax) calMax = raw;
 
   if (!isSoilSane(raw)) {
-    Serial.printf("raw %4d  ->  센서 이상(합선/단선 의심)   관측 min %4d / max %4d\n",
-                  raw, calMin, calMax);
+    // 어느 쪽 한계에 걸렸는지 구분해서 알려준다 — 원인이 정반대라 진단이 달라진다.
+    const char* why = (raw >= SOIL_RAW_AIR) ? "공기 중/미장착·단선 의심" : "합선 의심";
+    Serial.printf("raw %4d  ->  센서 이상(%s)   관측 min %4d / max %4d\n",
+                  raw, why, calMin, calMax);
     delay(1000);
     return;
   }
@@ -193,16 +417,49 @@ void calibrationTick() {
 }
 
 // ================= 급수 판단 =================
+// 정지 조건은 전부 먼저 본다 — "못 켜는 이유"보다 "꺼야 하는 이유"가 항상 우선이다.
 void updatePump(int percent, bool soilOk) {
-  if (!soilOk) { pumpStop("센서 이상"); return; }          // 안전장치 1
+  // [정지 1] 센서를 못 믿으면 급수도 못 믿는다. 공기/합선 모두 여기서 걸린다.
+  if (!soilOk) { pumpStop("센서 이상"); return; }
 
   if (pumpOn) {
-    if (millis() - pumpStartAt >= pumpRunMs) { pumpStop("최대시간 도달"); return; }  // 안전장치 2
+    // [정지 2] 최대시간 — 다른 모든 판단이 실패해도 이건 반드시 걸린다
+    if (millis() - pumpStartAt >= pumpRunMs) { pumpStop("최대시간 도달"); return; }
+    // [정지 3] 목표 도달. 물이 프로브까지 스미는 데 시간이 걸려 보통은 최대시간이 먼저다.
     if (percent >= MOISTURE_OFF) { pumpStop("목표 도달"); return; }
-  } else {
-    if (pumpEndedAt != 0 && millis() - pumpEndedAt < PUMP_COOLDOWN) return;        // 안전장치 3
-    if (percent < MOISTURE_ON) pumpStart(PUMP_MAX_MS);
+    return;
   }
+
+  // ---- 여기부터는 "자동급수를 새로 시작할까" 판단 ----
+  if (pumpLockout) return;                    // 무효 급수로 잠김 — 원격 명령이 풀어준다
+  if (millis() < BOOT_GRACE_MS) return;       // 부팅 직후 센서 안정화 대기
+  if (pumpEndedAt != 0 && millis() - pumpEndedAt < PUMP_COOLDOWN) return;   // 쿨다운
+
+  if (percent >= MOISTURE_ON) {               // 충분히 젖어 있음 = 직전 급수가 먹혔다
+    pumpFailStreak = 0;
+    pctAtPumpStart = -1;                      // 다음 급수는 새 기준으로 판정
+    return;
+  }
+
+  // 쿨다운이 끝났는데도 여전히 마르다. 직전 급수가 효과가 있었는지 지금 판정한다.
+  if (pctAtPumpStart >= 0) {
+    if (percent < pctAtPumpStart + PUMP_RISE_MIN_PCT) {
+      pumpFailStreak++;
+      Serial.printf("!! 급수 효과 없음 (%d%% -> %d%%, %d/%d회)\n",
+                    pctAtPumpStart, percent, pumpFailStreak, PUMP_FAIL_LIMIT);
+      if (pumpFailStreak >= PUMP_FAIL_LIMIT) {
+        pumpLockout = true;
+        Serial.println("!! 자동급수 잠금 — 물통이 비었거나 호스가 빠졌는지 확인하세요.");
+        Serial.println("   (펌프 공회전 방지. 원격 급수 명령 또는 재부팅으로 해제됩니다.)");
+        return;
+      }
+    } else {
+      pumpFailStreak = 0;                     // 오르긴 올랐다 = 급수 경로는 살아 있다
+    }
+  }
+
+  pctAtPumpStart = percent;
+  pumpStart(PUMP_MAX_MS);
 }
 
 // ================= 네트워크: WiFi (SoftAP 프로비저닝) =================
@@ -238,7 +495,15 @@ void wifiSetup() {
 
 // ================= 네트워크: MQTT 명령 수신 =================
 // 서버가 nook/<id>/command 로 보내는 JSON을 파싱해 처리.
-//   {"action":"water","duration":5}  {"action":"light_on"}  {"action":"light_off"}
+//   {"action":"water","duration":5,"src":"manual"}  {"action":"light_on"}  {"action":"light_off"}
+//
+// ★ src 로 "사람"과 "서버 크론"을 가른다.
+//   이 둘은 같은 water 명령이지만 의미가 정반대다. 사람이 누른 건 센서 판단을 덮어쓰겠다는
+//   의사 표시고, 크론은 그냥 시계가 울린 것이다. 크론에 사람의 권한을 주면 흙이 젖어 있어도
+//   시간마다 물을 붓는다. 그래서 게이트는 schedule 에만 건다.
+//
+//   src 가 없으면 manual 로 본다. 서버가 롤백돼 필드가 사라졌을 때 "사람의 버튼이 죽는" 쪽보다
+//   "자동화가 덜 도는" 쪽으로 실패하는 게 낫기 때문이다. 그때 열리는 위험은 듀티 상한이 막는다.
 void onCommand(char* topic, byte* payload, unsigned int len) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload, len);
@@ -247,13 +512,39 @@ void onCommand(char* topic, byte* payload, unsigned int len) {
   const char* action = doc["action"] | "";
 
   if (strcmp(action, "water") == 0) {
+    const char* src = doc["src"] | "manual";
+    bool fromSchedule = (strcmp(src, "schedule") == 0);
+
     int dur = doc["duration"] | 5;   // duration 없으면 기본 5초
     // 방어: 0/음수/과대값 차단. 음수를 unsigned로 캐스팅하면 거대한 값이 되어
     //       상한(30초)까지 급수될 수 있다 → 1~30초로 clamp.
     dur = constrain(dur, 1, (int)(PUMP_HARD_MAX_MS / 1000));
     unsigned long ms = (unsigned long)dur * 1000UL;
-    Serial.printf("[MQTT] 원격 급수 명령 %ds\n", dur);
-    pumpStart(ms);                   // 원격은 쿨다운 무시(사용자 의도). pumpOn이면 무시됨.
+    Serial.printf("[MQTT] 원격 급수 명령 %ds (src=%s)\n", dur, src);
+
+    if (fromSchedule) {
+      // 시간표 급수 — 자동급수와 똑같은 게이트를 받는다. 통과 못 하면 조용히 건너뛴다.
+      if (pumpLockout)                       { Serial.println("   -> 건너뜀: 자동급수 잠금 상태"); return; }
+      if (millis() < BOOT_GRACE_MS)          { Serial.println("   -> 건너뜀: 부팅 유예 중"); return; }
+      if (!lastSoilOk)                       { Serial.println("   -> 건너뜀: 토양센서 이상"); return; }
+      if (pumpEndedAt != 0 && millis() - pumpEndedAt < PUMP_COOLDOWN) {
+        Serial.println("   -> 건너뜀: 쿨다운 중"); return;
+      }
+      if (lastPercent >= MOISTURE_ON)        { Serial.printf("   -> 건너뜀: 흙이 충분히 젖음 (%d%%)\n", lastPercent); return; }
+
+      // 무효 급수 판정에 참여시킨다 — 물통이 비면 시간표 급수도 3회 뒤 잠긴다.
+      // (잠금을 해제하지는 않는다. 크론은 물통을 채웠다는 증거가 아니다.)
+      pctAtPumpStart = lastPercent;
+    } else {
+      // 사람이 누른 급수 — 쿨다운·토양 판단을 덮어쓴다. 과습 방어는 웹의 확인 다이얼로그가 한다.
+      // 물통을 채우고 눌렀다는 뜻이므로 무효 급수 잠금을 해제한다.
+      // 여전히 물이 없다면 다음 3회 무효 급수에서 다시 잠기므로 안전하다.
+      if (pumpLockout) {
+        pumpLockout = false; pumpFailStreak = 0; pctAtPumpStart = -1;
+        Serial.println("   -> 자동급수 잠금 해제 (사람이 요청한 급수)");
+      }
+    }
+    pumpStart(ms);                   // pumpOn이면 무시됨. 듀티 예산은 pumpStart가 본다.
   } else if (strcmp(action, "light_on") == 0) {
     Serial.println("[MQTT] 원격 조명 ON");
     relayWrite(PIN_RELAY_LIGHT, true);
@@ -356,6 +647,10 @@ void setup() {
   analogSetPinAttenuation(PIN_SOIL_AO, ADC_11db);   // 0~3.3V
   analogReadResolution(12);                         // 0~4095
 
+  // 듀티 이력을 NVS 에서 되살린다. 급수보다 먼저여야 한다 —
+  // 부팅 유예(60초)가 있어 여유는 있지만, 순서 자체를 코드로 못 박아 둔다.
+  dutyLoad();
+
   dht.begin();
 
   // --- 네트워크 초기화 (실패해도 로컬 로직은 계속) ---
@@ -373,15 +668,51 @@ void setup() {
   Serial.printf("DHT22   (DATA/GPIO%d)\n", PIN_DHT);
   Serial.printf("급수 기준: %d%% 미만 -> ON / %d%% 이상 -> OFF\n", MOISTURE_ON, MOISTURE_OFF);
   Serial.printf("토양 기준점: RAW_DRY=%d (0%%) / RAW_WET=%d (100%%)\n", RAW_DRY, RAW_WET);
-  if (PUMP_DRY_RUN) Serial.println("!! PUMP_DRY_RUN=true — 펌프 신호가 나가지 않습니다. 배선 확정 후 false로 되돌리세요.");
+  Serial.printf("급수 안전장치: 부팅유예 %lu초 / 공기감지 raw>=%d / 무효급수 %d회면 자동급수 잠금\n",
+                BOOT_GRACE_MS / 1000, SOIL_RAW_AIR, PUMP_FAIL_LIMIT);
+  Serial.printf("듀티 상한: 1시간 %lu초 / 24시간 %lu초 (모든 급수 경로 합산, 재부팅해도 유지)\n",
+                DUTY_BUDGET_1H / 1000, DUTY_BUDGET_24H / 1000);
+  Serial.printf("워치독: %lu초 내에 loop()이 돌지 않으면 재부팅\n", WDT_TIMEOUT_MS / 1000);
+  if (SOIL_RAW_AIR <= RAW_DRY) {
+    Serial.println("!! SOIL_RAW_AIR <= RAW_DRY — 마른 흙을 공기로 오진합니다. 흙 캘리브레이션이 아직 안 끝났습니다.");
+  }
+  if (PUMP_DRY_RUN) {
+    Serial.println("!! PUMP_DRY_RUN=true — 펌프 신호가 나가지 않습니다. 배선 확정 후 false로 되돌리세요.");
+  } else {
+    Serial.println("!! 실제 급수 활성화 — 첫 동작은 펌프 흡입구를 물그릇에 두고 지켜보세요.");
+  }
   if (CALIBRATION_MODE) {
     Serial.println("!! CALIBRATION_MODE=true — 토양 raw/% 만 출력하고 급수·전송 로직은 정지합니다.");
     Serial.println("   마른 흙 -> RAW_DRY, 물 준 흙 -> RAW_WET 로 채운 뒤 false 로 되돌리세요.");
   }
+  // 워치독은 **setup 이 다 끝난 뒤에** 무장한다. wifiSetup() 의 STA 접속 시도는 라우터가
+  // 없거나 느리면 타임아웃까지 수 초를 쓰는데, 그 전에 켜 두면 부팅이 워치독에 걸려
+  // 리셋 루프가 된다 — 고치려는 문제보다 나쁜 상태다.
+  // setup 구간을 안 지켜도 되는 이유: 펌프를 켜는 코드는 loop() 안에만 있고,
+  // 부팅 맨 앞에서 릴레이를 이미 OFF 로 확정했다.
+  //
+  // (Arduino core 3.x 는 구조체, 2.x 는 (초, panic) 인자를 받는다. 두 쪽 다 되게 둔다.)
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t wdtConfig = {
+    .timeout_ms = (uint32_t)WDT_TIMEOUT_MS,
+    .idle_core_mask = 0,
+    .trigger_panic = true,   // 물리면 패닉 → 리셋. 리셋되면 setup 맨 앞에서 펌프가 OFF 로 확정된다.
+  };
+  esp_task_wdt_reconfigure(&wdtConfig);
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_MS / 1000, true);
+#endif
+  esp_task_wdt_add(NULL);   // 이 태스크(loopTask)를 감시 대상에 넣는다
+
   printPinMap();
 }
 
 void loop() {
+  // 워치독에게 "아직 살아 있다"고 알린다. 한 바퀴에 한 번, 맨 앞에서 한 번만 한다 —
+  // 중간중간 뿌리면 "loop 이 끝까지 돌았는가"가 아니라 "어딘가는 지나갔는가"를 재게 되어
+  // 정작 잡아야 할 상태(한 지점에 갇힌 채 그 앞만 반복)를 못 잡는다.
+  esp_task_wdt_reset();
+
   // --- 재캘리브레이션용 ---
   if (CALIBRATION_MODE) {
     calibrationTick();
@@ -399,7 +730,14 @@ void loop() {
 
   // --- 네트워크 유지 (non-blocking) ---
   if (WiFi.status() == WL_CONNECTED) {
-    mqttEnsure();
+    // ★ 펌프가 도는 동안에는 재접속을 시도하지 않는다.
+    //   mqttEnsure()는 "non-blocking"이라고 적혀 있지만 그건 재시도 간격 이야기고,
+    //   mqtt.connect() 자체는 TCP 핸드셰이크 + CONNACK 대기라 브로커가 죽어 있거나
+    //   WiFi가 흔들리면 수 초를 그 안에서 보낸다. 그 사이 loop()이 돌지 못하고,
+    //   loop()이 못 돌면 아래 "펌프 타임아웃" 검사도 못 한다 —
+    //   즉 펌프가 예정 시간을 넘겨 계속 도는 유일한 경로가 여기다.
+    //   기다렸다 붙어도 잃는 것은 몇 초의 연결 지연뿐이지만, 반대는 물이 넘친다.
+    if (!pumpOn) mqttEnsure();
     mqtt.loop();                                  // 수신 콜백(onCommand) 처리
     if (mqtt.connected() && millis() - lastSend >= SEND_INTERVAL) {
       lastSend = millis();
@@ -429,12 +767,17 @@ void loop() {
   if (isnan(h) || isnan(t)) Serial.print("[DHT22] 읽기 실패   ");
   else                      Serial.printf("[대기] %.1f°C / %.1f%%   ", t, h);
 
-  if (soilOk) Serial.printf("[토양] %d%% (raw %d)   ", percent, raw);
-  else        Serial.printf("[토양] 이상 (raw %d)   ", raw);
+  if (soilOk)                    Serial.printf("[토양] %d%% (raw %d)   ", percent, raw);
+  else if (raw >= SOIL_RAW_AIR)  Serial.printf("[토양] 공기중/미장착 (raw %d)   ", raw);
+  else                           Serial.printf("[토양] 이상 (raw %d)   ", raw);
 
+  // 펌프가 왜 안 도는지가 로그에서 바로 보여야 현장에서 진단할 수 있다.
+  const char* pumpState = pumpOn      ? "ON"
+                        : pumpLockout ? "OFF (잠금)"
+                                      : "OFF";
   Serial.printf("[CH1] %s   [펌프] %s\n",
                 digitalRead(PIN_RELAY_LIGHT) == LOW ? "ON" : "OFF",
-                pumpOn ? "ON" : "OFF");
+                pumpState);
 
   updatePump(percent, soilOk);
 }
