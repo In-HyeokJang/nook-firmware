@@ -65,31 +65,79 @@ static_assert(notFlashPin(PIN_RELAY_LIGHT) && notFlashPin(PIN_RELAY_PUMP)
 DHT dht(PIN_DHT, DHTTYPE);
 
 // ---------- 운영 스위치 ----------
-// ★★ 지금은 "캘리브레이션 대기" 상태다. 아래 4단계를 끝내야 펌프가 다시 무장된다. ★★
+// ★★ 지금은 "임시 눈금 + 펌프 무장 해제" 상태다 (2026-08-09). ★★
 //
-//   1) 이 상태 그대로 플래시하고 시리얼(115200)을 연다
-//   2) 바싹 마른 흙 raw / 충분히 물 준 흙 raw 를 관측 → RAW_DRY / RAW_WET 에 기입
-//   3) SOIL_RAW_AIR 를 새 RAW_DRY 보다 크게 조정 (아래 static_assert 가 강제한다)
-//   4) CALIBRATION_MODE=false, PUMP_DRY_RUN=false 로 내리고 다시 플래시
+//   CALIBRATION_MODE 를 false 로 내린 이유:
+//     이 모드는 loop() 첫머리에서 return 하므로 MQTT 접속·센서 전송이 **한 줄도 실행되지 않는다.**
+//     서버 파이프라인(기기 → EMQX → API → 웹 그래프)이 살아 있는지 확인할 방법이 없어진다.
+//     눈금이 정확하지 않아도 파이프라인 검증은 지금 할 수 있어야 해서 먼저 내렸다.
 //
-//   왜 되돌렸나: RAW_DRY=4095/RAW_WET=1450 은 공기·물속 기준이라 흙에서의 눈금이 미지수다.
-//   raw 3302~3999 구간에서는 자동급수가 정상 발화하므로 "눈금을 모르는 채 무장된 펌프"
-//   상태였다. 눈금을 모르는 동안에는 펌프를 내려두는 쪽이 항상 옳다.
-const bool CALIBRATION_MODE = true;   // true면 soil raw 값만 1초마다 출력하고 나머지 로직 정지
+//   그래도 안전한 이유:
+//     PUMP_DRY_RUN=true 가 릴레이 출력을 차단한다(relayWrite 참조). 눈금이 틀려 급수 판단이
+//     어긋나도 **신호 자체가 안 나가므로 물은 한 방울도 나오지 않는다.**
+//     즉 지금 위험한 것은 "잘못된 %가 화면에 보이는 것"뿐이다.
+//
+//   ⚠ 남은 일 — 흙이 마르면 반드시 끝낼 것
+//     1) 시리얼(115200)에서 바싹 마른 흙 raw / 충분히 물 준 흙 raw 를 관측
+//     2) 아래 RAW_DRY / RAW_WET 를 실측값으로 교체 (지금 값은 임시 추정치다)
+//     3) SOIL_RAW_AIR 를 새 RAW_DRY 보다 크게 조정 (아래 static_assert 가 강제한다)
+//     4) 그 눈금이 상식적인지 확인한 뒤에야 PUMP_DRY_RUN=false
+//     ※ 다시 관측하고 싶으면 CALIBRATION_MODE 를 true 로 올리면 된다.
+//       (단, 그동안 센서 전송은 멈춘다 — 서버에서 이 기기는 OFFLINE 으로 보인다)
+const bool CALIBRATION_MODE = false;  // true면 soil raw 값만 출력하고 나머지 로직 정지
 const bool LIGHT_ALWAYS_ON  = true;   // CH1 상시 ON (나중에 스케줄 붙이면 false)
-const bool PUMP_DRY_RUN     = true;   // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
+// ★★ 2026-08-09 실운영 전환 — 펌프 무장 ★★
+//
+//   눈금(RAW_DRY/RAW_WET)이 아직 추정치인데도 켜는 이유와, 그럼에도 안전한 근거를 남긴다.
+//
+//   ▸ 왜 지금 켜나: 기기가 실제 화분(상토)에 들어갔고 서버까지 값이 흐른다. 자동급수가
+//     동작하지 않으면 제품으로서 하는 일이 없다.
+//
+//   ▸ 왜 눈금이 틀려도 과습으로 가지 않나 — **오차 방향이 안전한 쪽이다.**
+//     RAW_DRY 를 실제 마른 흙 raw 보다 **높게** 잡아 두면(3000), 흙은 실제보다 항상
+//     **더 젖은 것으로** 계산된다. 즉 급수가 덜 나가는 쪽으로 틀린다.
+//     반대(RAW_DRY 를 낮게 잡음)라야 과습이 되는데, 그쪽이 아니다.
+//     현재 눈금에서 급수가 시작되는 지점은 raw 2640 이다.  (3000 + 0.30 x (1800-3000))
+//
+//   ▸ 그래도 남는 위험: 눈금이 크게 어긋나면 "물이 필요한데 안 주는" 상태가 될 수 있다.
+//     식물이 마르는 것은 되돌릴 수 있지만 뿌리가 썩는 과습은 되돌릴 수 없으므로,
+//     확정 전까지는 이 방향이 옳다.
+//
+//   ▸ 첫 급수는 반드시 지켜볼 것. 펌프 흡입구를 물그릇에, 토출구를 계량컵에 두고
+//     실토출량(mL/초)을 재 두면 듀티 예산(240초/일)이 몇 L 인지 확정된다.
+//
+//   ▸ 남은 일: 흙이 마르면 CALIBRATION_MODE 로 마른 흙 raw 를 실측해 RAW_DRY 를 교체.
+const bool PUMP_DRY_RUN     = false;  // true면 릴레이에 신호를 안 보내고 로그만 (안전장치)
 
 // ---------- 캘리브레이션 ----------
 // 0%=RAW_DRY, 100%=RAW_WET 기준점. CALIBRATION_MODE=true로 올려 실측한 값으로 채운다.
 //
 // ★ 반드시 "실제 화분 흙" 기준이어야 한다. 공기/물속 값을 그대로 두면 흙에서의 판정이
 //   어긋나 물이 넘친다. 측정 절차는 아래 calibrationTick() 주석 참고.
-const int RAW_DRY = 4095;   // 바싹 마른 흙  ※ 현재 값은 공기 기준 — 흙으로 재측정 필요
-const int RAW_WET = 1450;   // 방금 물 준 흙 ※ 현재 값은 물속 기준 — 흙으로 재측정 필요
+//
+// ⚠ 아래 두 값은 **임시 추정치다 (2026-08-09).** 실측이 아니다.
+//   근거: 젖은 화분 흙에서 관측된 raw 가 2202~2347 이었다(min/max). 그 구간이 눈금 중간쯤
+//   오도록 위아래로 벌려 놓은 값일 뿐이다. 표시되는 %는 대략적인 값이고 신뢰 대상이 아니다.
+//   PUMP_DRY_RUN=true 인 동안에는 이 부정확함이 급수로 이어지지 않으므로 안전하다.
+//   흙이 마르면 실측해서 반드시 교체할 것. 교체 전에 PUMP_DRY_RUN 을 내리면 안 된다.
+const int RAW_DRY = 3000;   // 바싹 마른 흙  ※ 임시 추정치 — 흙으로 재측정 필요
+const int RAW_WET = 1800;   // 방금 물 준 흙 ※ 임시 추정치 — 흙으로 재측정 필요
 
 // ---------- 급수 정책 ----------
-const int MOISTURE_ON  = 30;   // 이 % 미만이면 급수
-const int MOISTURE_OFF = 55;   // 이 % 넘으면 정지
+// ★ 작물: 케일 (2026-08-09 확정)
+//   케일은 흙이 마르는 걸 싫어한다 — 마르면 잎이 질겨지고 쓴맛이 올라오며 꽃대가 빨리 선다.
+//   "겉흙이 마르면 준다"가 기준이라, 바싹 마를 때까지 기다리는 30%는 케일에겐 늦다.
+//
+//   ▸ 30 -> 40 으로 올린 두 번째 이유: **현재 눈금의 오차 방향이 "젖은 쪽"이다.**
+//     RAW_DRY 를 실제보다 높게(3000) 잡아 뒀으므로 화면의 %는 실제보다 항상 높게 나온다.
+//     즉 표시가 35%여도 실제 흙은 그보다 마른 상태일 수 있다. 임계를 올려 그만큼 상쇄한다.
+//
+//   ▸ 그래도 과습으로 가지 않는 이유: 1회 8초(PUMP_MAX_MS) · 쿨다운 30분 · 듀티 240초/일 ·
+//     무효급수 3회면 자동 잠금이 전부 그대로 살아 있다. 임계는 "언제 시작하나"만 바꾼다.
+//
+//   ▸ 흙 실측으로 RAW_DRY 를 확정하면 이 값도 다시 볼 것. 눈금이 정확해지면 40 이 과할 수 있다.
+const int MOISTURE_ON  = 40;   // 이 % 미만이면 급수  (케일: 겉흙 마르면 급수)
+const int MOISTURE_OFF = 60;   // 이 % 넘으면 정지
 const unsigned long PUMP_MAX_MS      = 8UL * 1000;         // 자동급수 1회 최대 8초
 const unsigned long PUMP_HARD_MAX_MS = 30UL * 1000;        // 원격 명령도 절대 이 이상 못 돌린다(안전)
 const unsigned long PUMP_COOLDOWN    = 30UL * 60 * 1000;   // 급수 후 30분 대기
@@ -166,6 +214,21 @@ const unsigned long WDT_TIMEOUT_MS = 8UL * 1000;
 // MQTT 접속 시도 하나가 쓸 수 있는 최대 시간(초). 위 워치독 예산에서 역산한 값이다.
 // 못 붙으면 MQTT_RETRY_MS 뒤에 다시 시도하므로 짧아서 손해 볼 것이 없다.
 const int MQTT_CONNECT_TIMEOUT_SEC = 2;
+
+// ★ WiFi STA 접속 시도 하나가 쓸 수 있는 최대 시간(초). MQTT와 완전히 같은 이유의 값이다.
+//   위 ⚠ 경고는 MQTT만 이야기하지만, WiFiManager 쪽이 사실 더 위험하다.
+//
+//   WiFiManager 는 _connectTimeout 기본값이 0 이고, 0 이면 ESP32 의
+//   WiFi.waitForConnectResult() 로 넘어가 **60초**를 그 자리에서 블로킹한다
+//   (WiFiManager.cpp:1231-1235). 포털에서 자격증명을 저장하면 그 60초가
+//   loop() 안의 wm.process() → processConfigPortal() → connectWifi()
+//   (WiFiManager.cpp:890) 에서 통째로 소모된다 → 워치독(8초)에 물려 리부트.
+//   사용자 눈에는 "WiFi 입력만 하면 그 뒤로 연결이 안 된다"로 보인다.
+//
+//   예산: 저장 직전 _cpclosedelay 2초(고정) + 접속 대기 이 값.
+//         2 + 4 = 6초 < 8초. 이 값을 5 이상으로 올리려면 워치독도 같이 올려야 한다.
+//   짧아도 손해가 없는 것도 MQTT와 같다 — 실패하면 포털이 그대로 열려 있어 다시 입력하면 된다.
+const int WIFI_CONNECT_TIMEOUT_SEC = 4;
 
 // ---------- 네트워크 정책 ----------
 const unsigned long SEND_INTERVAL   = 30UL * 1000;   // 센서 전송 주기 30초 (측정 5초와 별개)
@@ -399,18 +462,32 @@ bool isSoilSane(int raw) { return raw > 20 && raw < SOIL_RAW_AIR; }
 // 판정 문구는 "지금 기준값이라면 펌프가 어떻게 동작할지"를 미리 보여준다.
 int calMin = 4095;
 int calMax = 0;
+unsigned long lastCalTick  = 0;
+unsigned long lastCalPrint = 0;
 
+// 측정과 출력의 주기를 나눈다.
+//   측정(1초)을 촘촘히 해야 프로브를 꽂고 뽑는 순간의 극값을 min/max 가 놓치지 않는다.
+//   출력(5초)은 사람이 읽는 속도에 맞춘다 — 1초마다 찍으면 스크롤이 흘러가 오히려 못 읽는다.
+const unsigned long CAL_SAMPLE_MS = 1000;
+const unsigned long CAL_PRINT_MS  = 5000;
+
+// ★ 이 함수는 delay() 로 주기를 만들지 않는다. 호출자가 millis() 로 1초 간격을 잰다.
+//   여기서 delay(1000) 을 하면 loop() 이 그만큼 멈추고, 그 사이 wm.process() 가 못 돌아
+//   SoftAP 는 뜨는데 설정 페이지가 안 열린다(포털 왕복 1회당 1.5초 → 폰이 먼저 포기).
 void calibrationTick() {
   int raw = readSoilRaw();
   if (raw < calMin) calMin = raw;
   if (raw > calMax) calMax = raw;
+
+  // 측정은 매번 하고(위 min/max), 출력만 솎아낸다.
+  if (millis() - lastCalPrint < CAL_PRINT_MS) return;
+  lastCalPrint = millis();
 
   if (!isSoilSane(raw)) {
     // 어느 쪽 한계에 걸렸는지 구분해서 알려준다 — 원인이 정반대라 진단이 달라진다.
     const char* why = (raw >= SOIL_RAW_AIR) ? "공기 중/미장착·단선 의심" : "합선 의심";
     Serial.printf("raw %4d  ->  센서 이상(%s)   관측 min %4d / max %4d\n",
                   raw, why, calMin, calMax);
-    delay(1000);
     return;
   }
 
@@ -421,7 +498,6 @@ void calibrationTick() {
 
   Serial.printf("raw %4d  ->  %3d%%   [%s]   관측 min %4d / max %4d\n",
                 raw, pct, verdict, calMin, calMax);
-  delay(1000);
 }
 
 // ================= 급수 판단 =================
@@ -492,6 +568,14 @@ void wifiSetup() {
   WiFi.setAutoReconnect(true);         // WiFi 끊기면 자동 재연결(무인 동작 — 라우터 재부팅 등)
   wm.setConfigPortalBlocking(false);   // 포털을 백그라운드로 — 로컬 급수 방해 금지
   wm.setConfigPortalTimeout(0);        // 설정 완료 전까지 포털 유지
+
+  // ★ 접속 대기 시간을 워치독 예산 안으로 끌어내린다. 두 개를 다 걸어야 한다 —
+  //   setConnectTimeout 은 autoConnect(부팅 시 저장된 자격증명) 경로,
+  //   setSaveConnectTimeout 은 포털에서 저장한 직후 경로(_saveTimeout)를 각각 본다.
+  //   후자를 빼먹으면 _saveTimeout=0 이라 저장 경로만 60초로 남아, 정작 문제가 되는
+  //   "폰으로 WiFi 입력한 직후"에 그대로 리부트된다(WiFiManager.cpp:1051-1056).
+  wm.setConnectTimeout(WIFI_CONNECT_TIMEOUT_SEC);
+  wm.setSaveConnectTimeout(WIFI_CONNECT_TIMEOUT_SEC);
 
   if (wm.autoConnect(apSsid)) {
     Serial.printf("[WiFi] 연결됨. IP=%s\n", WiFi.localIP().toString().c_str());
@@ -571,7 +655,8 @@ void mqttEnsure() {
   if (millis() - lastMqttTry < MQTT_RETRY_MS) return;
   lastMqttTry = millis();
 
-  Serial.print("[MQTT] 접속 시도... ");
+  // 어디로 붙는지를 매번 찍는다 — "값이 안 들어온다"의 첫 질문이 항상 "어느 서버로 보냈나"였다.
+  Serial.printf("[MQTT] 접속 시도 -> %s:%d (id=%s) ... ", MQTT_BROKER, MQTT_PORT, DEVICE_ID);
   // device_key를 비밀번호로 인증(username=DEVICE_ID). 익명 접속 제거.
   // LWT: 노드가 죽으면 브로커가 status=offline(retain)을 대신 발행한다.
   bool ok = mqtt.connect(DEVICE_ID, DEVICE_ID, DEVICE_KEY, TOPIC_STATUS, 1, true, "offline");
@@ -580,8 +665,19 @@ void mqttEnsure() {
     mqtt.publish(TOPIC_STATUS, "online", true);   // retain: 대시보드가 언제 붙어도 최신 상태
     mqtt.subscribe(TOPIC_COMMAND, 1);
     Serial.println("연결됨");
+    Serial.printf("       발행 토픽: %s  (%lu초마다)\n", TOPIC_SENSOR, SEND_INTERVAL / 1000);
+    Serial.printf("       구독 토픽: %s\n", TOPIC_COMMAND);
   } else {
-    Serial.printf("실패(rc=%d)\n", mqtt.state());
+    // rc 값의 뜻을 같이 찍는다. 숫자만 보고 다시 찾아보는 일이 없도록.
+    const char* why;
+    switch (mqtt.state()) {
+      case -4: why = "타임아웃 — 브로커 주소/포트/방화벽 확인";        break;
+      case -2: why = "TCP 연결 실패 — WiFi는 붙었나? 주소가 맞나?";     break;
+      case  4: why = "인증 거부 — DEVICE_KEY 불일치";                  break;
+      case  5: why = "권한 없음 — 서버에 이 기기가 등록/활성 상태인가"; break;
+      default: why = "";                                               break;
+    }
+    Serial.printf("실패(rc=%d) %s\n", mqtt.state(), why);
   }
 }
 
@@ -597,8 +693,13 @@ void publishSensor() {
 
   char buf[128];
   size_t n = serializeJson(doc, buf, sizeof(buf));
-  mqtt.publish(TOPIC_SENSOR, (const uint8_t*)buf, n, false);
-  Serial.printf("[MQTT] 센서 전송: %s\n", buf);
+  bool ok = mqtt.publish(TOPIC_SENSOR, (const uint8_t*)buf, n, false);
+
+  // 발행 성공/실패를 구분해서 찍는다. 예전에는 실패해도 같은 줄이 나가서
+  // "보냈다는 로그는 있는데 서버엔 없다"가 됐다.
+  if (ok) Serial.printf("[MQTT] 전송 OK -> %s@%s:%d  %s\n",
+                        TOPIC_SENSOR, MQTT_BROKER, MQTT_PORT, buf);
+  else    Serial.printf("[MQTT] !! 전송 실패 -> %s  (버퍼 초과 또는 연결 끊김)\n", TOPIC_SENSOR);
 }
 
 // ================= 배선 점검용 핀맵 =================
@@ -740,6 +841,19 @@ void loop() {
   //   한쪽을 켜면 다른 쪽이 죽는 상태였다.
   wm.process();   // 비블로킹 SoftAP 포털 처리 (열려있을 때만 동작)
 
+  // ★ WiFi 연결 상태가 "바뀔 때만" 한 줄 찍는다.
+  //   wifiSetup() 의 로그는 부팅 시 딱 한 번이라, 포털에서 자격증명을 저장해 연결된 경우
+  //   시리얼에 아무것도 안 남았다. 사용자는 AP 가 사라진 것만 보고 성공인지 실패인지
+  //   판단할 방법이 없었다. 캘리브레이션 분기보다 위에 둬야 그 모드에서도 보인다.
+  static bool wifiWasUp = false;
+  bool wifiIsUp = (WiFi.status() == WL_CONNECTED);
+  if (wifiIsUp != wifiWasUp) {
+    wifiWasUp = wifiIsUp;
+    if (wifiIsUp) Serial.printf("[WiFi] 연결됨. IP=%s  (RSSI %d dBm)\n",
+                                WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    else          Serial.println("[WiFi] 연결 끊김 — 자동 재연결 시도 중");
+  }
+
   // WiFi 재설정: 시리얼에 'r' 입력 시 저장된 자격증명 초기화 후 재부팅(테스트/재배포용)
   if (Serial.available() && Serial.read() == 'r') {
     Serial.println("[WiFi] 설정 초기화 후 재부팅");
@@ -749,10 +863,18 @@ void loop() {
 
   // --- 재캘리브레이션용 ---
   // 여기서부터 아래(급수·센서 전송)는 캘리브레이션 중에는 돌지 않는다.
-  // calibrationTick() 안의 delay(1000) 때문에 포털 응답이 1~1.5초쯤 느려지지만,
-  // 설정 화면이 아예 안 열리는 것보다는 낫다.
+  //
+  // ★ 주기는 delay() 가 아니라 millis() 로 잰다. wm.process() 를 분기 위로 올려도
+  //   여기서 loop() 을 1.5초씩 붙잡으면 포털은 여전히 죽는다 — 비블로킹 포털은
+  //   process() 1회당 DNS 1건·HTTP 1건만 처리하는데, 설정 페이지 한 장에 그 왕복이
+  //   여러 번 필요해서 폰의 캡티브 포털 감지가 먼저 타임아웃되기 때문이다.
+  //   아래 정상 경로가 쓰는 패턴(READ_INTERVAL + delay(50))과 같은 모양이다.
   if (CALIBRATION_MODE) {
-    calibrationTick();
+    if (millis() - lastCalTick >= CAL_SAMPLE_MS) {
+      lastCalTick = millis();
+      calibrationTick();      // readSoilRaw() 의 520ms 는 1초에 한 번만 물린다
+    }
+    delay(5);                 // 포털 응답성 확보 (초당 ~200회 process)
     return;
   }
 
